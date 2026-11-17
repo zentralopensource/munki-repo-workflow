@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Description</key>
+	<string>Stub recipe that makes the processors in this folder available as shared processors, e.g. com.zentral.autopkg.SharedProcessors/S3Uploader. It does nothing when run.</string>
+	<key>Identifier</key>
+	<string>com.zentral.autopkg.SharedProcessors</string>
+	<key>Input</key>
+	<dict/>
+	<key>Process</key>
+	<array/>
+</dict>
+</plist>
