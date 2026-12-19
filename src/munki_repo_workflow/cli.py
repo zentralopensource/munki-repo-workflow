@@ -7,6 +7,7 @@
     munki-repo-workflow autopkg seed-state [RECIPE…] # one-off: state for downloads already imported
     munki-repo-workflow autopkg trust-info update R… # trust-info PR
     munki-repo-workflow autopkg trust-info verify    # check every override's trust info
+    munki-repo-workflow import FILE                  # manual / internal installer → PR
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -25,7 +26,7 @@ import sys
 from . import __version__, autopkg_recipes_dir
 from . import config as config_mod
 from .installer import InstallerError, put_installers
-from .store import StoreError, open_store
+from .store import StoreError, open_store, store_from_config
 
 
 def log(msg):
@@ -292,6 +293,53 @@ def cmd_trust_info_verify(args):
     return 1 if failed else 0
 
 
+# --- import -----------------------------------------------------------------------
+
+def register_import(sub, p):
+    imp = command(sub, "import", cmd_import, "import an installer by hand: makepkginfo, bucket, PR",
+                  p.config, p.pr, p.json)
+    imp.add_argument("file", help="the installer (.pkg, .dmg)")
+    imp.add_argument("--name", help="item name (default: from makepkginfo)")
+    imp.add_argument("--version", help="item version (default: from makepkginfo)")
+    imp.add_argument("--subdir", help="folder under pkgs/ and pkgsinfo/ (default: apps/<name>)")
+    imp.add_argument("--catalog", help="catalog (default: the config's newest, e.g. testing)")
+    imp.add_argument("--team-id", help="require a .pkg signed by this Apple Developer team ID")
+    imp.add_argument("--makepkginfo", default=os.environ.get("MAKEPKGINFO", "/usr/local/munki/makepkginfo"),
+                     help="makepkginfo command (default: $MAKEPKGINFO or /usr/local/munki/makepkginfo)")
+    imp.add_argument("--makepkginfo-arg", action="append", metavar="ARG", help="an option for makepkginfo "
+                                                                              "(repeatable)")
+
+
+def cmd_import(args):
+    from . import importer, notify
+    from .git import Git
+    from .github import propose
+    config = load_config(args)
+    git = Git(config.root)
+    refuse_if_changed(git, os.path.join(git.rel(config.munki_repo_path), "pkgsinfo"))
+    if args.team_id:
+        importer.check_pkg_signature(args.file, args.team_id)
+        log(f"signature: Developer ID team {args.team_id}")
+    path, data, results = importer.import_installer(
+        config, store_from_config(config.bucket), args.file, name=args.name, version=args.version,
+        subdir=args.subdir, catalog=args.catalog, extra_args=args.makepkginfo_arg or [],
+        makepkginfo=args.makepkginfo, log=log)
+    name, version = data["name"], str(data["version"])
+    rows = [("Catalogs", ", ".join(data["catalogs"]))]
+    rows += [("Installer", f"`pkgs/{r.location}` ({r.status})") for r in results]
+    rows += [("SHA-256", f"`{data.get('installer_item_hash', '')}`")]
+    if args.team_id:
+        rows.append(("Signed by", f"Developer ID team `{args.team_id}`"))
+    body = f"**{name} {version}**, imported from `{os.path.basename(args.file)}`.\n\n" + notify.md_table(["", ""], rows)
+    pr = propose(git, github(args), branch=f"import/{name}-{version}".replace(" ", "-"), base=git.current_branch(),
+                 paths=[git.rel(path)], title=f"Import {name} {version}", body=body, kind="import", key=name,
+                 version=version, log=log)
+    notify.job_summary("### Import\n\n" + body)
+    emit_json(args, {"pkginfo": git.rel(path), "name": name, "version": version,
+                     "pr": pr["number"] if pr else None, "results": [r.as_dict() for r in results]})
+    return 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -305,7 +353,7 @@ def cmd_paths(args):
 
 # --- the parser -------------------------------------------------------------------
 
-REGISTRARS = (register_config, register_installer, register_autopkg, register_paths)
+REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_paths)
 
 
 def build_parser():
@@ -324,12 +372,13 @@ def main(argv=None):
     from .catalogs import CatalogError
     from .git import GitError
     from .github import GitHubError
+    from .importer import ImporterError
 
     args = build_parser().parse_args(argv)
     try:
         status = args.func(args)
     except (config_mod.ConfigError, InstallerError, StoreError, AutoPkgError, CatalogError, GitError, GitHubError,
-            RuntimeError) as e:
+            ImporterError, RuntimeError) as e:
         log(f"error: {e}")
         status = 1
     except Exception as e:
