@@ -5,3 +5,9 @@ __pycache__/
 # Experiment work dirs (AutoPkg source, venvs, caches, scratch repos)
 experiments/work/
 experiments/*/work/
+
+# Python tooling
+.venv/
+dist/
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,50 @@
+[project]
+name = "munki-repo-workflow"
+dynamic = ["version"]
+description = "Run a Munki repository with the installers in a bucket and the metadata in git"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"  # the oldest we support (tomllib); we run the newest, see .python-version
+dependencies = [
+    # 1.36: request_checksum_calculation; IfNoneMatch on PutObject and
+    # CompleteMultipartUpload.
+    "boto3>=1.36",
+]
+
+[project.scripts]
+munki-repo-workflow = "munki_repo_workflow.cli:main"
+
+[dependency-groups]
+dev = [
+    "moto[s3]>=5.1",
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]  # license / license-files (PEP 639)
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/munki_repo_workflow/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/munki_repo_workflow"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["experiments"]
+
+[tool.ruff.per-file-target-version]
+# AutoPkg imports the processor shim into its own bundled Python (3.10 in
+# AutoPkg 2.9), not the library's; tests/test_shim.py runs it there.
+"src/munki_repo_workflow/autopkg_recipes/**/*.py" = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
