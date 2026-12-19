@@ -8,6 +8,9 @@
     munki-repo-workflow autopkg trust-info update R… # trust-info PR
     munki-repo-workflow autopkg trust-info verify    # check every override's trust info
     munki-repo-workflow import FILE                  # manual / internal installer → PR
+    munki-repo-workflow catalogs build               # catalogs/ from pkgsinfo (makecatalogs -s)
+    munki-repo-workflow catalogs publish             # build + inventory check + upload + Zentral sync
+    munki-repo-workflow check                        # PR checks (read-only)
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -340,6 +343,95 @@ def cmd_import(args):
     return 0
 
 
+# --- catalogs ---------------------------------------------------------------------
+
+def register_catalogs(sub, p):
+    cmds = group(sub, "catalogs", "catalogs")
+    command(cmds, "build", cmd_catalogs_build, "build catalogs/ from pkgsinfo, like makecatalogs -s", p.config)
+    publish = command(cmds, "publish", cmd_catalogs_publish,
+                      "build, check every installer against the bucket, upload catalogs/, icons/ and "
+                      "client_resources/, sync Zentral", p.config, p.dry_run, p.notify, p.json)
+    publish.add_argument("--no-sync", action="store_true", help="don't ask Zentral to sync")
+    publish.add_argument("--no-inventory-check", action="store_true", help="publish even if installers are missing")
+
+
+def cmd_catalogs_build(args):
+    from . import catalogs
+    catalogs.build(load_config(args).munki_repo_path, log=log)
+    return 0
+
+
+def cmd_catalogs_publish(args):
+    from . import catalogs, notify
+    from . import pkginfo as pi
+    config = load_config(args)
+    store = store_from_config(config.bucket)
+    warnings = catalogs.build(config.munki_repo_path, log=log)
+    if not args.no_inventory_check:
+        items = list(pi.iter_pkgsinfo(config.munki_repo_path))
+        problems = [str(p) for p in catalogs.check_inventory(items, store.objects("pkgs/"))]
+        for problem in problems:
+            log(f"error: {problem}")
+        if problems:
+            send_slack(config, notify.slack_message(":x: Munki repo not published",
+                                                    [f"{len(problems)} installer problems"], ok=False,
+                                                    sections=[("Problems", problems[:20])]), args)
+            notify.job_summary("### Publish\n\nNot published:\n\n" + "\n".join(f"- {p}" for p in problems))
+            return 1
+        log(f"inventory: {len(items)} pkginfo checked against the bucket")
+    result = catalogs.upload_tree(config.munki_repo_path, store, dry_run=args.dry_run, log=log)
+    log(f"uploaded {len(result.uploaded)}, unchanged {result.unchanged}")
+    for key in result.stale:
+        log(f"note: {key} is only in the bucket (not deleted)")
+    sync = None
+    if config.zentral and not args.no_sync and not args.dry_run:
+        token = os.environ.get(config.zentral.api_token_secret)
+        if token:
+            sync = catalogs.zentral_sync(config.zentral.fqdn, config.zentral.repository_id, token, log=log)
+        else:
+            sync = {"status": "FAILURE", "summary": f"${config.zentral.api_token_secret} is not set"}
+        log(f"Zentral sync: {sync['status']}: {sync['summary']}")
+    ok = sync is None or sync["status"] in ("SUCCESS", "SKIPPED")
+    lines = [f"{len(result.uploaded)} files uploaded, {result.unchanged} unchanged"]
+    if result.emptied:
+        lines.append(f"{len(result.emptied)} catalogs emptied: {', '.join(result.emptied)}")
+    if sync:
+        lines += [f"Zentral sync: {sync['status']}", sync["summary"]]
+    if not args.dry_run:
+        send_slack(config, notify.slack_message(f"{':white_check_mark:' if ok else ':x:'} Munki repo published",
+                                                lines, ok=ok, sections=[("Warnings", warnings[:20])]), args)
+    notify.job_summary("### Publish\n\n" + "\n".join(f"- {line}" for line in lines))
+    emit_json(args, {"uploaded": result.uploaded, "unchanged": result.unchanged, "emptied": result.emptied,
+                     "stale": result.stale, "sync": sync, "warnings": warnings})
+    return 0 if ok else 1
+
+
+# --- check ------------------------------------------------------------------------
+
+def register_check(sub, p):
+    check = command(sub, "check", cmd_check, "PR checks: pkginfo, catalogs, shards, installers in the bucket, "
+                                            "download state", p.config, p.json)
+    check.add_argument("--no-bucket", action="store_true", help="skip the bucket checks (no credentials)")
+
+
+def cmd_check(args):
+    from . import autopkg, check, notify
+    config = load_config(args)
+    store = None if args.no_bucket else store_from_config(config.bucket)
+    problems, warnings = check.check_repo(config, store, autopkg.Layout(config.root).state_dir, log=log)
+    for w in warnings:
+        log(f"warning: {w}")
+    for problem in problems:
+        log(f"error: {problem}")
+    log(f"check: {len(problems)} problems, {len(warnings)} warnings")
+    md = "### Check\n\n" + ("\n".join(f"- :x: {p}" for p in problems) or "No problems.")
+    if warnings:
+        md += "\n\n" + "\n".join(f"- {w}" for w in warnings)
+    notify.job_summary(md)
+    emit_json(args, {"problems": problems, "warnings": warnings})
+    return 1 if problems else 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -353,7 +445,8 @@ def cmd_paths(args):
 
 # --- the parser -------------------------------------------------------------------
 
-REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_paths)
+REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_catalogs,
+              register_check, register_paths)
 
 
 def build_parser():
