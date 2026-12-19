@@ -1,0 +1,388 @@
+"""`autopkg run`, `seed-state` and trust info, with the real AutoPkg and Munki.
+
+Each test gets a customer repo holding the recipes of tests/fixtures/recipes
+and overrides made by `autopkg make-override`. A vendor server
+(tests/macos.py) serves real installers built with pkgbuild and hdiutil.
+AutoPkg downloads them with its URLDownloader, imports them with
+MunkiImporter (Munki's makepkginfo), and runs the S3Uploader shim as --post.
+Only GitHub is faked: the services are tested for real end to end in a
+customer repo.
+"""
+
+import json
+import os
+import plistlib
+import shutil
+
+import macos
+import pytest
+from conftest import FakeGitHub, git, read_plist, sha256, write_pkginfo
+
+from munki_repo_workflow import autopkg, autopkg_recipes_dir
+from munki_repo_workflow import downloadstate as ds
+from munki_repo_workflow.git import Git
+
+pytestmark = pytest.mark.requires("autopkg", "munki")
+
+RECIPES = os.path.join(os.path.dirname(__file__), "fixtures", "recipes")
+FILES = {"Tool.munki": "Tool.pkg", "App.munki": "App.dmg"}
+
+
+class Env:
+    """A customer repo, the real AutoPkg, a vendor, and a fake GitHub."""
+
+    def __init__(self, root, config, tmp_path, vendor, installers):
+        self.root, self.config, self.tmp = root, config, tmp_path
+        self.vendor, self.installers = vendor, installers
+        self.repo = root / "munki_repo"
+        self.overrides = root / "autopkg" / "RecipeOverrides"
+        self.bucket = tmp_path / "bucket"
+        self.cache = tmp_path / "cache"
+        self.prefs = str(tmp_path / "prefs.plist")
+        self.gh = FakeGitHub()
+
+    def setup(self):
+        autopkg.setup(self.config, self.prefs, [macos.AUTOPKG], cache_dir=str(self.cache),
+                      repo_dir=str(self.tmp / "repos"), log=lambda m: None)
+
+    def autopkg(self, *keys):
+        return autopkg.AutoPkg([macos.AUTOPKG], self.prefs, keys)
+
+    def publish(self, name, version, data=None):
+        """The vendor publishes `version` of Tool (a flat pkg) or App (an app in a DMG)."""
+        if data is None:
+            build = self.installers.pkg if name == "Tool" else self.installers.app_dmg
+            data = build(name, version).read_bytes()
+        self.vendor.publish(FILES[f"{name}.munki"], data)
+        return data
+
+    def add_recipe(self, name):
+        """An override made by `autopkg make-override` (App's in YAML), pointed at the vendor."""
+        yaml = name == "App.munki"
+        rc, out = self.autopkg().command("make-override", name, *(["--format", "yaml"] if yaml else []))
+        assert rc == 0, out
+        url = self.vendor.url(FILES[name])
+        if yaml:
+            path = self.overrides / f"{name}.recipe.yaml"
+            text = path.read_text()
+            assert "DOWNLOAD_URL: http://127.0.0.1/App.dmg" in text, text
+            path.write_text(text.replace("DOWNLOAD_URL: http://127.0.0.1/App.dmg", f"DOWNLOAD_URL: {url}"))
+        else:
+            path = self.overrides / f"{name}.recipe"
+            data = read_plist(path)
+            data["Input"]["DOWNLOAD_URL"] = url
+            path.write_bytes(plistlib.dumps(data))
+        self.commit(f"add {name}")
+
+    def commit(self, message):
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", message)
+
+    def runner(self, gh=True, keys=()):
+        return autopkg.Runner(self.config, self.autopkg(*keys), Git(self.root), self.gh if gh else None,
+                              log=lambda m: None)
+
+    def run(self, *names, keys=()):
+        return self.runner(keys=keys).run(list(names) or None)
+
+    def downloads(self, recipe_id):
+        return self.cache / recipe_id / "downloads"
+
+    def merge(self, branch):
+        git(self.root, "merge", "-q", "--ff-only", branch)
+
+    def status(self):
+        return git(self.root, "status", "--porcelain")
+
+    def local_installers(self):
+        pkgs = self.repo / "pkgs"
+        return [p for p in pkgs.rglob("*") if p.is_file()] if pkgs.exists() else []
+
+    def bucket_objects(self):
+        return sorted(str(p.relative_to(self.bucket)) for p in self.bucket.rglob("*") if p.is_file())
+
+    def show(self, ref, path):
+        return git(self.root, "show", f"{ref}:{path}")
+
+
+@pytest.fixture
+def env(customer_repo, tmp_path, vendor, installers):
+    root, config = customer_repo
+    shutil.copytree(RECIPES, root / "autopkg" / "recipes")
+    e = Env(root, config, tmp_path, vendor, installers)
+    e.commit("recipes")
+    e.setup()
+    e.publish("Tool", "1.0")
+    e.add_recipe("Tool.munki")
+    return e
+
+
+def test_setup_writes_prefs(env, tmp_path):
+    prefs = read_plist(env.prefs)
+    assert prefs["MUNKI_REPO"] == str(env.repo)
+    assert prefs["RECIPE_OVERRIDE_DIRS"] == [str(env.overrides)]
+    assert prefs["RECIPE_SEARCH_DIRS"][:2] == [str(env.root / "autopkg/recipes"), autopkg_recipes_dir()]
+    assert prefs["CACHE_DIR"] == str(env.cache) and prefs["FAIL_RECIPES_WITHOUT_TRUST_INFO"] is True
+    assert prefs["MUNKI_REPO_WORKFLOW_CLI"].endswith("-m munki_repo_workflow")
+    assert oct(os.stat(env.prefs).st_mode & 0o777) == "0o600"
+    # a recipe repo in repos.txt: AutoPkg clones it (a local path, no network)
+    recipes = tmp_path / "our-recipes"
+    recipes.mkdir()
+    shutil.copy(os.path.join(RECIPES, "Tool.download.recipe"), recipes / "Other.download.recipe")
+    git(tmp_path, "init", "-q", "-b", "main", str(recipes))
+    git(recipes, "add", "-A")
+    git(recipes, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "recipes")
+    (env.root / "autopkg/repos.txt").write_text(f"{recipes}  # ours\n\n")
+    env.setup()
+    prefs = read_plist(env.prefs)
+    [(clone, info)] = prefs["RECIPE_REPOS"].items()
+    assert info["URL"] == str(recipes) and os.path.isdir(os.path.join(clone, ".git"))
+    assert clone.startswith(str(env.tmp / "repos")) and clone in prefs["RECIPE_SEARCH_DIRS"]
+    env.setup()  # again: our keys rewritten, the clone kept and searched
+    prefs = read_plist(env.prefs)
+    assert list(prefs["RECIPE_REPOS"]) == [clone] and clone in prefs["RECIPE_SEARCH_DIRS"]
+    assert prefs["CACHE_DIR"] == str(env.cache)
+
+
+def test_first_import_opens_a_pr(env):
+    data = env.installers.pkg("Tool", "1.0").read_bytes()
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert r.status == "imported", r
+    assert (r.name, r.version, r.branch, r.pr) == ("Tool", "1.0", "autopkg/Tool-1.0", 1)
+    # the check pass downloads; the full pass gets a 304 (docs/design.md)
+    assert env.vendor.answers("Tool.pkg", mark) == [200, 304]
+    # the working tree is back on main, clean, with no local installer
+    assert env.status() == "" and git(env.root, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+    assert env.local_installers() == []
+    # the branch, pushed: MunkiImporter's pkginfo, with the bucket location, and the download state
+    files = git(env.root, "ls-tree", "-r", "--name-only", "origin/autopkg/Tool-1.0").split()
+    [pkginfo_path] = [f for f in files if f.startswith("munki_repo/pkgsinfo/") and not f.endswith(".keep")]
+    assert pkginfo_path == "munki_repo/pkgsinfo/apps/Tool/Tool-1.0.plist"
+    pkginfo = plistlib.loads(env.show("origin/autopkg/Tool-1.0", pkginfo_path).encode())
+    key = f"apps/Tool/{sha256(data)}/Tool-1.0.pkg"
+    assert pkginfo["installer_item_location"] == key and pkginfo["installer_item_hash"] == sha256(data)
+    assert (pkginfo["name"], pkginfo["version"], pkginfo["catalogs"]) == ("Tool", "1.0", ["testing"])
+    assert pkginfo["receipts"][0]["packageid"] == "com.example.tool"
+    assert (env.bucket / "pkgs" / key).read_bytes() == data
+    [state] = [f for f in files if f.startswith("autopkg/download-state/local.munki.Tool/")]
+    entry = json.loads(env.show("origin/autopkg/Tool-1.0", state))
+    assert ds.validate_entry(entry) == []
+    assert (entry["file_name"], entry["sha256"], entry["file_size"]) == ("Tool.pkg", sha256(data), len(data))
+    assert entry["etag"] == env.vendor.files["Tool.pkg"][1]
+    pr = env.gh.pulls[1]
+    assert pr["title"] == "Update Tool to 1.0"
+    assert f"`pkgs/{key}` (stored)" in pr["body"]
+    assert "<!-- com.zentral.munki.pr kind=autopkg key=local.munki.Tool version=1.0 -->" in pr["body"]
+    assert not (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).exists()
+
+
+def test_ephemeral_rerun_restores_and_gets_a_304(env):
+    env.run()
+    env.merge("autopkg/Tool-1.0")
+    shutil.rmtree(env.cache)  # a fresh hosted runner
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert r.status == "unchanged" and r.restored == ["Tool.pkg"]
+    # AutoPkg read the headers restored from git and downloaded nothing
+    assert env.vendor.answers("Tool.pkg", mark) == [304] and env.vendor.bytes_sent(mark) == 0
+    placeholder = env.downloads("local.munki.Tool") / "Tool.pkg"
+    assert ds.is_placeholder(placeholder)
+    assert os.path.getsize(placeholder) == len(env.installers.pkg("Tool", "1.0").read_bytes())
+    assert len(env.gh.pulls) == 1
+
+
+def test_new_version_supersedes_the_open_pr(env):
+    env.run()
+    env.publish("Tool", "2.0")
+    [r] = env.run()
+    assert (r.status, r.version, r.pr) == ("imported", "2.0", 2), r
+    assert env.gh.pulls[1]["state"] == "closed" and (1, "Superseded by #2.") in env.gh.comments
+    branches = git(env.root, "ls-remote", "--heads", "origin").split()
+    assert "refs/heads/autopkg/Tool-2.0" in branches and "refs/heads/autopkg/Tool-1.0" not in branches
+
+
+def test_rerun_of_the_same_version_updates_its_pr(env):
+    env.run()
+    shutil.rmtree(env.cache)  # main has no state yet: an ephemeral runner downloads again
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert env.vendor.answers("Tool.pkg", mark) == [200, 304]
+    assert r.status == "imported" and r.pr == 1 and r.uploaded == ["already present"]
+    assert len(env.gh.pulls) == 1 and env.gh.pulls[1]["state"] == "open"
+
+
+def test_dmg_and_yaml_override(env):
+    env.publish("App", "1.0")
+    env.add_recipe("App.munki")
+    override = env.overrides / "App.munki.recipe.yaml"
+    assert autopkg.recipe_identifier(str(override)) == "local.munki.App"  # written by AutoPkg itself
+    [r] = env.run("App.munki")
+    assert (r.status, r.name, r.version) == ("imported", "App", "1.0"), r
+    pkginfo = plistlib.loads(env.show("autopkg/App-1.0", "munki_repo/pkgsinfo/apps/App/App-1.0.plist").encode())
+    assert pkginfo["installer_type"] == "copy_from_dmg"
+    assert pkginfo["items_to_copy"][0]["source_item"] == "App.app"
+    assert pkginfo["installer_item_location"].endswith("/App-1.0.dmg")
+
+
+def test_placeholder_is_removed_before_the_full_pass(env):
+    env.publish("App", "1.0")
+    env.add_recipe("App.munki")
+    env.run("App.munki")
+    env.merge("autopkg/App-1.0")
+    # main also has state for a download the recipe no longer makes: restored
+    # as a placeholder, and never replaced by the check pass
+    old = {"schema": ds.STATE_SCHEMA, "recorded_at": "2026-01-01T00:00:00Z", "file_name": "Old.dmg",
+           "file_size": 4096, "sha256": "0" * 64, "etag": '"old"', "last_modified": ""}
+    (env.root / "autopkg/download-state/local.munki.App/20260101T000000Z-000000000000.json").write_text(
+        json.dumps(old))
+    env.commit("old state")
+    shutil.rmtree(env.cache)
+    env.publish("App", "2.0")
+    [r] = env.run("App.munki")
+    assert (r.status, r.version) == ("imported", "2.0"), r
+    assert r.restored == ["App.dmg", "Old.dmg"]
+    assert "placeholder Old.dmg removed before the full pass" in r.notes
+    assert not (env.downloads("local.munki.App") / "Old.dmg").exists()
+
+
+@pytest.mark.parametrize("failure", ["import", "upload"])
+def test_failure_discards_and_forgets(env, failure, tmp_path):
+    keys = ()
+    if failure == "import":  # the vendor serves something that isn't a package: makepkginfo fails
+        env.publish("Tool", "1.0", data=b"<html>Service unavailable</html>")
+        expected = "Processor: MunkiImporter: Error: creating pkginfo for"
+    else:  # the bucket is unreachable: the S3Uploader shim fails
+        bad = tmp_path / "bad.toml"
+        bad.write_text('schema = "com.zentral.munki.config/v1"\n[bucket]\nurl = "file:///nonexistent-bucket"\n')
+        keys = (f"MUNKI_REPO_WORKFLOW_CONFIG={bad}",)
+        expected = "S3Uploader: Error: munki-repo-workflow installer put failed"
+    [r] = env.run(keys=keys)
+    assert r.status == "failed" and r.failed and expected in r.error, r
+    assert env.status() == ""
+    assert not env.downloads("local.munki.Tool").exists()
+    assert env.local_installers() == []
+    assert env.gh.pulls == {}
+    assert "refs/heads/autopkg" not in git(env.root, "ls-remote", "--heads", "origin")
+    # nothing remembered: the next run downloads again and imports
+    env.publish("Tool", "1.0")
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert r.status == "imported" and env.vendor.answers("Tool.pkg", mark)[0] == 200
+
+
+def test_check_failure(env):
+    env.vendor.fail("Tool.pkg", 500)
+    [r] = env.run()
+    assert r.status == "check failed" and "Processor: URLDownloader" in r.error and "500" in r.error, r
+    assert env.status() == "" and env.gh.pulls == {}
+
+
+def test_changed_but_nothing_imported(env):
+    env.run()
+    env.merge("autopkg/Tool-1.0")
+    shutil.rmtree(env.repo / "catalogs")  # a fresh checkout: catalogs/ isn't in git
+    env.vendor.touch("Tool.pkg")  # same bytes, new ETag
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert env.vendor.answers("Tool.pkg", mark) == [200, 304]
+    # MunkiImporter found the installer's hash in catalogs/all, built from main before the run
+    assert r.status == "changed, nothing imported", r
+    assert (env.repo / "catalogs" / "all").exists()
+    assert env.status() == "" and env.local_installers() == [] and len(env.gh.pulls) == 1
+    assert len(os.listdir(env.root / "autopkg/download-state/local.munki.Tool")) == 1
+
+
+def test_interrupted_run_forgets_the_download(env):
+    env.run()
+    (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).write_text("")  # killed mid-way
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert "forgot the downloads of an interrupted run" in r.notes
+    assert env.vendor.answers("Tool.pkg", mark) == [200, 304]  # downloaded again
+    assert r.status == "imported" and r.pr == 1  # same version: its PR is updated
+
+
+def test_refuses_with_local_changes(env):
+    write_pkginfo(env.repo, "stray.plist", name="X", version="1")
+    with pytest.raises(autopkg.AutoPkgError, match="uncommitted changes"):
+        env.run()
+
+
+def test_unknown_recipe(env):
+    with pytest.raises(autopkg.AutoPkgError, match="no override named Nope.munki"):
+        env.run("Nope.munki")
+
+
+def test_no_github_commits_locally(env):
+    [r] = env.runner(gh=False).run()
+    assert r.status == "imported" and r.pr is None
+    assert git(env.root, "rev-parse", "--verify", "autopkg/Tool-1.0").strip()
+    assert "autopkg/Tool-1.0" not in git(env.root, "ls-remote", "--heads", "origin")
+
+
+def test_summary(env):
+    env.publish("App", "1.0")
+    env.add_recipe("App.munki")
+    env.vendor.fail("App.dmg", 503)
+    results = env.run()
+    message, markdown = autopkg.summarize(results)
+    assert message["text"] == ":package: AutoPkg run: 1 imported, 1 failed"
+    assert "Tool 1.0 (<https://github.example/pr/1|PR #1>)" in json.dumps(message)
+    assert "| App.munki | check failed |" in markdown
+
+
+def test_seed_state(env):
+    env.run()
+    env.merge("autopkg/Tool-1.0")
+    # a repo migrated without download state: main has Tool's pkginfo, not its state
+    git(env.root, "rm", "-q", "-r", "autopkg/download-state/local.munki.Tool")
+    env.commit("no state")
+    shutil.rmtree(env.cache)
+    env.publish("App", "1.0")  # never imported: a real update
+    env.add_recipe("App.munki")
+    objects = env.bucket_objects()
+    results, saved = autopkg.seed_state(env.config, env.autopkg(), Git(env.root), log=lambda m: None)
+    by = {r.recipe: r for r in results}
+    assert by["Tool.munki"].status == "seeded", by
+    assert (by["App.munki"].status, by["App.munki"].version) == ("update available, not seeded", "1.0")
+    [path] = saved
+    assert path.startswith("autopkg/download-state/local.munki.Tool/")
+    assert json.loads((env.root / path).read_text())["etag"] == env.vendor.files["Tool.pkg"][1]
+    assert not env.downloads("local.munki.App").exists()  # the cache is never ahead of git
+    assert env.bucket_objects() == objects and env.local_installers() == []  # no --post
+    env.commit("seed")  # what the CLI's PR does
+    results, _ = autopkg.seed_state(env.config, env.autopkg(), Git(env.root), ["Tool.munki"], log=lambda m: None)
+    assert results[0].status == "has state"
+
+
+def test_trust_info(env, capsys):
+    from munki_repo_workflow.cli import main
+
+    def cli(*args):
+        with pytest.raises(SystemExit) as e:
+            main(["autopkg", "trust-info", *args, "--config", env.config.path, "--prefs", env.prefs,
+                  "--autopkg", macos.AUTOPKG])
+        return e.value.code, capsys.readouterr().err
+
+    assert cli("verify")[0] == 0
+    code, err = cli("update", "Tool.munki", "--no-pr")
+    assert code == 0 and "Tool.munki: trust info already current" in err, err
+    # the parent recipe changes upstream
+    parent = env.root / "autopkg/recipes/Tool.download.recipe"
+    parent.write_text(parent.read_text().replace("Downloads Tool,", "Downloads Tool (changed),"))
+    env.commit("parent changed")
+    code, err = cli("verify")
+    assert code == 1 and "Tool.munki: FAILED" in err, err
+    code, err = cli("update", "Tool.munki", "--no-pr")
+    assert code == 0, err
+    assert env.status() == ""
+    override = plistlib.loads(env.show("trust-info/Tool", "autopkg/RecipeOverrides/Tool.munki.recipe").encode())
+    trust = override["ParentRecipeTrustInfo"]["parent_recipes"]["com.zentral.test.download.Tool"]
+    assert trust["sha256_hash"] == sha256(parent.read_bytes())
+
+
+def test_recipe_identifier_yaml(tmp_path):
+    path = tmp_path / "X.munki.recipe.yaml"
+    path.write_text("Description: x\nIdentifier: local.munki.X  # ours\nParentRecipe: com.x\n")
+    assert autopkg.recipe_identifier(str(path)) == "local.munki.X"

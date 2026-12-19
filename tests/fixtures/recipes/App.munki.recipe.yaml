@@ -1,0 +1,25 @@
+Description: Downloads App, an application in a disk image, from the tests' vendor server (tests/macos.py), and imports it into the Munki repo. YAML, as some community recipes are.
+Identifier: com.zentral.test.munki.App
+MinimumVersion: '2.3'
+
+Input:
+  NAME: App
+  DOWNLOAD_URL: http://127.0.0.1/App.dmg
+  MUNKI_REPO_SUBDIR: apps/%NAME%
+  pkginfo:
+    catalogs:
+      - testing
+    name: '%NAME%'
+
+Process:
+  - Processor: URLDownloader
+    Arguments:
+      url: '%DOWNLOAD_URL%'
+      filename: '%NAME%.dmg'
+
+  - Processor: EndOfCheckPhase
+
+  - Processor: MunkiImporter
+    Arguments:
+      pkg_path: '%pathname%'
+      repo_subdirectory: '%MUNKI_REPO_SUBDIR%'

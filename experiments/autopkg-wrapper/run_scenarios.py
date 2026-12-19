@@ -1,13 +1,17 @@
-"""Scenarios for autopkg/run_autopkg.py in a throwaway git repo.
+"""Scenarios for `munki-repo-workflow autopkg run` in a throwaway customer repo.
 
 Uses two small real downloads (dockutil.munki ~1 MB, Shottr.munki ~2.6 MB),
 the fixture overrides, the S3Uploader post-processor with a local folder as
-the bucket, and a curl wrapper that logs every transfer.
+the bucket, and a curl wrapper that logs every transfer. Branches stay
+local (--no-pr).
 
-    AUTOPKG="<venv>/bin/python -E -s <autopkg-3.0.0>/Code/autopkg" \
-      python3 -I experiments/autopkg-wrapper/run_scenarios.py
+    AUTOPKG=/usr/local/bin/autopkg python3 -I experiments/autopkg-wrapper/run_scenarios.py
 
-Needs experiments/setup.sh to have run (experiments/work/prefs.plist, recipe repos).
+AUTOPKG can also be AutoPkg 3.0 from source:
+"<venv>/bin/python -E -s <autopkg-3.0.0>/Code/autopkg".
+
+Recipe repos: `autopkg setup` adds or updates the fixtures' parent repos
+(network).
 """
 import glob
 import json
@@ -25,9 +29,13 @@ CACHE = os.path.join(W, "cache")
 BUCKET = os.path.join(W, "bucket")
 CURL_LOG = os.path.join(W, "curl.log")
 PREFS = os.path.join(W, "prefs.plist")
-WRAPPER = os.path.join(ROOT, "autopkg", "run_autopkg.py")
+FIXTURES = os.path.join(ROOT, "experiments", "fixtures", "RecipeOverrides")
+PARENT_REPOS = ["jessepeterson-recipes", "jleggat-recipes", "haircut-recipes"]
 RECIPES = ["dockutil.munki", "Shottr.munki"]
-ENV = dict(os.environ, AUTOPKG_RECIPE_MAP_PATH=os.path.join(W, "recipe_map.json"))
+CLI = os.environ.get("MUNKI_REPO_WORKFLOW_CLI") or os.path.join(ROOT, ".venv", "bin", "munki-repo-workflow")
+# GIT_CONFIG_*: nothing from the developer's own git setup (commit signing, hooks)
+ENV = dict(os.environ, AUTOPKG_RECIPE_MAP_PATH=os.path.join(W, "recipe_map.json"), GIT_CONFIG_GLOBAL=os.devnull,
+           GIT_CONFIG_NOSYSTEM="1")
 
 
 def sh(cmd, cwd=None, check=True):
@@ -43,10 +51,16 @@ def git(*args, check=True):
 
 def setup():
     shutil.rmtree(W, ignore_errors=True)
-    for d in ("munki_repo/pkgs", "munki_repo/pkgsinfo", "munki_repo/icons", "munki_repo/manifests",
-              "autopkg/download-state"):
+    for d in ("munki_repo/pkgs", "munki_repo/pkgsinfo", "munki_repo/icons", "autopkg/download-state",
+              "autopkg/RecipeOverrides"):
         os.makedirs(os.path.join(REPO, d))
         open(os.path.join(REPO, d, ".keep"), "w").close()
+    for name in RECIPES:
+        shutil.copy(os.path.join(FIXTURES, name + ".recipe"), os.path.join(REPO, "autopkg/RecipeOverrides"))
+    with open(os.path.join(REPO, "autopkg/repos.txt"), "w") as f:
+        f.write("\n".join(PARENT_REPOS) + "\n")
+    os.makedirs(BUCKET)
+    write_config(os.path.join(REPO, "munki-repo-workflow.toml"), f"file://{BUCKET}")
     with open(os.path.join(REPO, ".gitignore"), "w") as f:  # as in a customer repo
         f.write("munki_repo/catalogs/\nmunki_repo/pkgs/*\n!munki_repo/pkgs/.keep\n"
                 "munki_repo/icons/_icon_hashes.plist\n")
@@ -55,26 +69,39 @@ def setup():
     git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
     git("config", "user.name", "test")
     git("config", "user.email", "test@example.com")
-    os.makedirs(BUCKET)
     with open(os.path.join(W, "curl-logged"), "w") as f:
         f.write(f'#!/bin/zsh\nexec /usr/bin/curl -w "%output{{>>{CURL_LOG}}}%{{http_code}}\\t%{{size_download}}\\t%{{url_effective}}\\n" "$@"\n')
     os.chmod(os.path.join(W, "curl-logged"), 0o755)
-    with open(os.path.join(ROOT, "experiments", "work", "prefs.plist"), "rb") as f:
+    sh([CLI, "autopkg", "setup", "--prefs", PREFS, "--cache-dir", CACHE, "--autopkg", autopkg_cmd()], cwd=REPO)
+    with open(PREFS, "rb") as f:
         prefs = plistlib.load(f)
-    prefs.update(MUNKI_REPO=os.path.join(REPO, "munki_repo"), CACHE_DIR=CACHE,
-                 CURL_PATH=os.path.join(W, "curl-logged"), MUNKI_S3_URL=f"file://{BUCKET}")
+    prefs["CURL_PATH"] = os.path.join(W, "curl-logged")
     with open(PREFS, "wb") as f:
         plistlib.dump(prefs, f)
+
+
+def autopkg_cmd():
+    return os.environ.get("AUTOPKG") or "/usr/local/bin/autopkg"
+
+
+def write_config(path, url):
+    if not os.path.isabs(path):
+        path = os.path.join(W, path)
+    with open(path, "w") as f:
+        f.write(f'schema = "com.zentral.munki.config/v1"\n[bucket]\nurl = "{url}"\n')
+    return path
 
 
 def wrapper(*recipes, extra=()):
     open(CURL_LOG, "w").close()
     report = os.path.join(W, "report.json")
-    cmd = [sys.executable, "-I", WRAPPER, "--prefs", PREFS, "--report", report, *extra, *recipes]
-    if os.environ.get("AUTOPKG"):
-        cmd[3:3] = ["--autopkg", os.environ["AUTOPKG"]]
+    if os.path.exists(report):
+        os.unlink(report)
+    cmd = [CLI, "autopkg", "run", "--prefs", PREFS, "--autopkg", autopkg_cmd(), "--no-pr", "--no-notify",
+           "--report", report, *extra, *recipes]
     p = sh(cmd, cwd=REPO, check=False)
-    results = json.load(open(report)) if os.path.exists(report) else [{"status": "no report", "error": p.stderr[-500:]}]
+    results = (json.load(open(report))["results"] if os.path.exists(report)
+               else [{"status": "no report", "error": p.stderr[-500:]}])
     transfers = [l.rstrip("\n").split("\t") for l in open(CURL_LOG) if "api.github.com" not in l]
     installer_bytes = sum(int(t[1]) for t in transfers if t[0] == "200" and int(t[1]) > 100_000)
     return dict(rc=p.returncode, results=results, transfers=[(t[0], int(t[1]), t[2][:70]) for t in transfers],
@@ -98,10 +125,11 @@ def report(title, run):
     snap = snapshot()
     print(f"\n=== {title}: wrapper rc={run['rc']}, installer bytes downloaded={run['installer_bytes']}")
     for r in run["results"]:
-        keep = {k: r[k] for k in ("recipe", "status", "forgot_interrupted_download", "restored", "changed_downloads", "placeholders_removed",
-                                 "uploaded", "branch", "error") if r.get(k)}
-        if r.get("state_saved"):
-            keep["state_saved"] = [os.path.basename(p) for p in r["state_saved"]]
+        keep = {k: r[k] for k in ("recipe", "status", "restored", "changed_downloads", "uploaded", "branch", "error",
+                                 "notes") if r.get(k)}
+        state = [os.path.basename(p) for p in r.get("paths", []) if "download-state" in p]
+        if state:
+            keep["state_saved"] = state
         print("   ", json.dumps(keep))
     for t in run["transfers"]:
         print("    curl:", *t)
@@ -147,7 +175,8 @@ def main():
     git("commit", "-q", "-m", "drop Shottr")
     shutil.rmtree(CACHE)
     out.append(report("S6 upload fails: changes discarded",
-                      wrapper("Shottr.munki", extra=["-k", "MUNKI_S3_URL=file:///nonexistent-bucket"])))
+                      wrapper("Shottr.munki", extra=["-k", "MUNKI_REPO_WORKFLOW_CONFIG="
+                                                     + write_config("bad.toml", "file:///nonexistent-bucket")])))
 
     out.append(report("S7 re-run after the failure", wrapper("Shottr.munki")))
 

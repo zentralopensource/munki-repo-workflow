@@ -1,8 +1,12 @@
 # Experiment: two-pass AutoPkg wrapper
 
-Runs [`autopkg/run_autopkg.py`](../../autopkg/run_autopkg.py) through eight
-scenarios in a throwaway git repo. Results and context:
-[docs/ci-design.md](../../docs/ci-design.md#experiment-two-pass-wrapper).
+Runs `munki-repo-workflow autopkg run` ([`autopkg.py`](../../src/munki_repo_workflow/autopkg.py)) through eight
+scenarios in a throwaway git repo, against two real vendors on the
+internet. Results and context:
+[docs/design.md](../../docs/design.md#experiment-two-pass-wrapper).
+
+The same scenarios, with assertions and a local vendor server instead of
+the internet, are regression tests: [tests/test_autopkg.py](../../tests/test_autopkg.py).
 
 The setup:
 
@@ -13,12 +17,16 @@ The setup:
 - a curl wrapper that logs every transfer
 
 ```bash
-experiments/setup.sh    # shared prefs + recipe repos
-AUTOPKG="<venv>/bin/python -E -s <autopkg-3.0.0>/Code/autopkg" \
-  python3 -I experiments/autopkg-wrapper/run_scenarios.py
+uv sync                 # the CLI in .venv
+AUTOPKG=/usr/local/bin/autopkg python3 -I experiments/autopkg-wrapper/run_scenarios.py
 ```
 
-`AUTOPKG` can also be the system AutoPkg 2.9. Everything lands in `work/`
+The harness builds a customer repo (config, overrides, `repos.txt`) and runs
+`autopkg setup` itself, which adds or updates the parent recipe repos.
+
+`AUTOPKG` is the installed AutoPkg 2.9 above; for 3.0 from source, use
+`"<venv>/bin/python -E -s <autopkg-3.0.0>/Code/autopkg"`. Results from both
+are in the design doc. Everything lands in `work/`, or in `$WORKDIR`
 (gitignored): the test repo with its branches, the cache, the bucket folder,
 `curl.log` and `scenarios.json`. A full run downloads about 10 MB.
 

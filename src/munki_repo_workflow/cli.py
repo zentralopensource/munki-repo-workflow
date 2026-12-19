@@ -2,6 +2,11 @@
 
     munki-repo-workflow config check                 # validate munki-repo-workflow.toml
     munki-repo-workflow installer put --pkginfo P    # what the S3Uploader AutoPkg processor runs
+    munki-repo-workflow autopkg setup                # AutoPkg prefs + recipe repos
+    munki-repo-workflow autopkg run [RECIPE…]        # two-pass run, one PR per app and version
+    munki-repo-workflow autopkg seed-state [RECIPE…] # one-off: state for downloads already imported
+    munki-repo-workflow autopkg trust-info update R… # trust-info PR
+    munki-repo-workflow autopkg trust-info verify    # check every override's trust info
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -14,6 +19,7 @@ Exit status: 0 on success, 1 on failure.
 import argparse
 import json
 import os
+import shlex
 import sys
 
 from . import __version__, autopkg_recipes_dir
@@ -159,6 +165,133 @@ def cmd_installer_put(args):
     return 0
 
 
+# --- autopkg ----------------------------------------------------------------------
+
+def register_autopkg(sub, p):
+    cmds = group(sub, "autopkg", "AutoPkg runs")
+    setup = command(cmds, "setup", cmd_autopkg_setup, "write the AutoPkg prefs and add or update the recipe repos",
+                    p.config, p.autopkg)
+    setup.add_argument("--cache-dir", help="AutoPkg cache (default: kept from the prefs, or ~/Library/AutoPkg/Cache)")
+    setup.add_argument("--repo-dir", help="recipe repos (default: kept from the prefs, or "
+                                          "~/Library/AutoPkg/RecipeRepos)")
+
+    run = command(cmds, "run", cmd_autopkg_run, "two-pass run; one PR per app and version",
+                  p.config, p.autopkg, p.pr, p.notify, p.json)
+    run.add_argument("recipes", nargs="*", help="override names, e.g. Firefox.munki (default: every override)")
+    run.add_argument("--report", help="write the results as JSON here")
+
+    seed = command(cmds, "seed-state", cmd_autopkg_seed_state,
+                   "one-off: record the download state of recipes whose download is already imported",
+                   p.config, p.autopkg, p.pr, p.json)
+    seed.add_argument("recipes", nargs="*", help="override names (default: every override)")
+    seed.add_argument("--force", action="store_true", help="also recipes that already have state")
+
+    trust = group(cmds, "trust-info", "recipe trust info")
+    update = command(trust, "update", cmd_trust_info_update, "update the trust info of overrides, one PR each",
+                     p.config, p.autopkg, p.pr)
+    update.add_argument("recipes", nargs="+", help="override names, e.g. Firefox.munki")
+    verify = command(trust, "verify", cmd_trust_info_verify, "verify the trust info of overrides (default: all)",
+                     p.config, p.autopkg)
+    verify.add_argument("recipes", nargs="*", help="override names (default: every override)")
+
+
+def open_autopkg(args):
+    from .autopkg import AutoPkg, default_prefs_path
+    prefs = args.prefs or default_prefs_path()
+    if not os.path.exists(prefs):
+        raise RuntimeError(f"{prefs}: no AutoPkg prefs; run `munki-repo-workflow autopkg setup` first")
+    return AutoPkg(shlex.split(args.autopkg), prefs, keys=args.key or [])
+
+
+def cmd_autopkg_setup(args):
+    from . import autopkg
+    autopkg.setup(load_config(args), args.prefs or autopkg.default_prefs_path(), shlex.split(args.autopkg),
+                  args.cache_dir, args.repo_dir, log=log)
+    return 0
+
+
+def cmd_autopkg_run(args):
+    from . import autopkg, notify
+    from .git import Git
+    config = load_config(args)
+    runner = autopkg.Runner(config, open_autopkg(args), Git(config.root), github(args), log=log)
+    results = runner.run(args.recipes or None)
+    message, markdown = autopkg.summarize(results)
+    notify.job_summary(markdown)
+    send_slack(config, message, args)
+    if args.report:
+        with open(args.report, "w") as f:
+            f.write(autopkg.run_results_json(results))
+    emit_json(args, [r.as_dict() for r in results])
+    return 1 if any(r.failed for r in results) else 0
+
+
+def cmd_autopkg_seed_state(args):
+    from . import autopkg, notify
+    from .git import Git
+    from .github import propose
+    config = load_config(args)
+    git = Git(config.root)
+    results, saved = autopkg.seed_state(config, open_autopkg(args), git, args.recipes or None, force=args.force,
+                                        log=log)
+    md = "### Seed download state\n\n" + notify.md_table(
+        ["Recipe", "Status", "Detail"], [(r.recipe, r.status, r.error or r.version) for r in results])
+    notify.job_summary(md)
+    if saved:
+        propose(git, github(args), branch="autopkg/seed-download-state", base=git.current_branch(), paths=saved,
+                title="Seed the AutoPkg download state",
+                body=md + "\n\nOne entry per download already imported, so hosted runners stop downloading "
+                          "them on every run.",
+                kind="seed-state", key="all", log=log)
+    emit_json(args, [r.as_dict() for r in results])
+    return 1 if any(r.status == "failed" for r in results) else 0
+
+
+def cmd_trust_info_update(args):
+    from . import autopkg
+    from .git import Git
+    from .github import propose
+    config = load_config(args)
+    ap, git = open_autopkg(args), Git(config.root)
+    overrides_rel = git.rel(autopkg.Layout(config.root).overrides_dir)
+    refuse_if_changed(git, overrides_rel)
+    status = 0
+    for name in args.recipes:
+        _ok, verify_output = autopkg.verify_trust_info(ap, name)
+        autopkg.update_trust_info(ap, name)
+        paths = sorted(git.changes(overrides_rel))
+        if not paths:
+            log(f"{name}: trust info already current")
+            continue
+        try:
+            propose(git, github(args), branch=f"trust-info/{autopkg.branch_slug(name.removesuffix('.munki'))}",
+                    base=git.current_branch(), paths=paths, title=f"Update trust info of {name}",
+                    body=autopkg.trust_info_body(name, verify_output), kind="trust-info", key=name, log=log)
+        except Exception as e:
+            git.discard(paths)
+            log(f"error: {name}: {e}")
+            status = 1
+    return status
+
+
+def cmd_trust_info_verify(args):
+    from . import autopkg, notify
+    config = load_config(args)
+    ap = open_autopkg(args)
+    names = args.recipes or list(autopkg.overrides(autopkg.Layout(config.root)))
+    failed = []
+    for name in names:
+        ok, output = autopkg.verify_trust_info(ap, name)
+        log(f"{name}: {'OK' if ok else 'FAILED'}")
+        if not ok:
+            failed.append(name)
+            log(output)
+    notify.job_summary("### Trust info\n\n" + (
+        "\n".join(f"- :x: {n}: run the trust-info workflow, audit the parent recipe changes" for n in failed)
+        or f"All {len(names)} overrides verified."))
+    return 1 if failed else 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -172,7 +305,7 @@ def cmd_paths(args):
 
 # --- the parser -------------------------------------------------------------------
 
-REGISTRARS = (register_config, register_installer, register_paths)
+REGISTRARS = (register_config, register_installer, register_autopkg, register_paths)
 
 
 def build_parser():
@@ -187,10 +320,16 @@ def build_parser():
 
 
 def main(argv=None):
+    from .autopkg import AutoPkgError
+    from .catalogs import CatalogError
+    from .git import GitError
+    from .github import GitHubError
+
     args = build_parser().parse_args(argv)
     try:
         status = args.func(args)
-    except (config_mod.ConfigError, InstallerError, StoreError, RuntimeError) as e:
+    except (config_mod.ConfigError, InstallerError, StoreError, AutoPkgError, CatalogError, GitError, GitHubError,
+            RuntimeError) as e:
         log(f"error: {e}")
         status = 1
     except Exception as e:
