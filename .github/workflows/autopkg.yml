@@ -1,0 +1,127 @@
+# Reusable: the AutoPkg run. Two passes, one PR per app and version.
+#
+# The library is checked out and installed at this workflow's own commit
+# (job.workflow_sha): pinning the workflow pins the library.
+name: AutoPkg
+
+on:
+  workflow_call:
+    inputs:
+      recipes:
+        description: Override names separated by spaces (default, every override)
+        type: string
+        default: ""
+      seed_state:
+        description: Run `autopkg seed-state` instead of `autopkg run` (one-off, after a migration)
+        type: boolean
+        default: false
+      runner:
+        description: Runner label (a self-hosted Mac mini, or a hosted macOS runner)
+        type: string
+        default: macos-26
+      cache_dir:
+        description: Persistent AutoPkg cache on a self-hosted runner (default, the runner's own)
+        type: string
+        default: ""
+      app_client_id:
+        description: Client ID of the GitHub App that pushes branches and opens PRs
+        type: string
+        required: true
+      aws_role_arn:
+        description: S3 only, the role to assume with OIDC (default, static keys from the secrets)
+        type: string
+        default: ""
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      APP_PRIVATE_KEY:
+        required: true
+      BUCKET_ACCESS_KEY_ID:
+        required: false
+      BUCKET_SECRET_ACCESS_KEY:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  autopkg:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    concurrency:
+      group: munki-repo-workflow-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write  # S3 OIDC role
+    steps:
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          token: ${{ steps.app.outputs.token }}
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install AutoPkg and Munki
+        run: munki-repo-workflow/workflow-scripts/install-macos-tools.sh autopkg munki
+      - name: Commit as the App
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: munki-repo-workflow/workflow-scripts/git-identity.sh
+      - name: Bucket credentials (S3 role)
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Bucket credentials (keys)
+        if: inputs.aws_role_arn == ''
+        env:
+          KEY_ID: ${{ secrets.BUCKET_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.BUCKET_SECRET_ACCESS_KEY }}
+        run: munki-repo-workflow/workflow-scripts/bucket-credentials.sh
+      - name: Set up AutoPkg
+        working-directory: repo
+        env:
+          AUTOPKG_GITHUB_TOKEN: ${{ github.token }}  # AutoPkg's own GitHub API calls
+          CACHE_DIR: ${{ inputs.cache_dir }}
+        run: munki-repo-workflow autopkg setup ${CACHE_DIR:+--cache-dir "$CACHE_DIR"}
+      - name: Run AutoPkg
+        if: ${{ !inputs.seed_state }}
+        working-directory: repo
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RECIPES: ${{ inputs.recipes }}
+        # RECIPES is split on spaces on purpose; the CLI accepts only override names
+        run: munki-repo-workflow autopkg run $RECIPES --report "$RUNNER_TEMP/autopkg-run.json"
+      - name: Seed the download state
+        if: ${{ inputs.seed_state }}
+        working-directory: repo
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          RECIPES: ${{ inputs.recipes }}
+        run: munki-repo-workflow autopkg seed-state $RECIPES

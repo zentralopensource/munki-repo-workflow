@@ -560,6 +560,7 @@ dependencies = [
 dev = [
     { name = "moto", extra = ["s3"] },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 
@@ -570,6 +571,7 @@ requires-dist = [{ name = "boto3", specifier = ">=1.36" }]
 dev = [
     { name = "moto", extras = ["s3"], specifier = ">=5.1" },
     { name = "pytest", specifier = ">=8" },
+    { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "ruff", specifier = ">=0.8" },
 ]
 

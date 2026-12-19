@@ -1,0 +1,65 @@
+# Reusable: the weekly lifecycle PR (promotion, rollout, pruning of old
+# pkgsinfo, download-state clean-up). It never touches the bucket.
+name: Lifecycle
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ubuntu-latest
+      app_client_id:
+        description: Client ID of the GitHub App that pushes the branch and opens the PR
+        type: string
+        required: true
+    secrets:
+      APP_PRIVATE_KEY:
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          token: ${{ steps.app.outputs.token }}
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Commit as the App
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: munki-repo-workflow/workflow-scripts/git-identity.sh
+      - name: Lifecycle
+        working-directory: repo
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: munki-repo-workflow lifecycle --pr

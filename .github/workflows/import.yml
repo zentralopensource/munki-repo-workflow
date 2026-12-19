@@ -1,0 +1,139 @@
+# Reusable: import an installer by hand, or from an internal project's CI
+# (repository_dispatch → a caller workflow → this). The file is downloaded,
+# checked against the given SHA-256, imported with makepkginfo, stored in
+# the bucket, and proposed in a PR.
+name: Import
+
+on:
+  workflow_call:
+    inputs:
+      url:
+        description: HTTPS URL of the installer
+        type: string
+        required: true
+      sha256:
+        description: Its SHA-256 (the download must match)
+        type: string
+        required: true
+      name:
+        type: string
+        default: ""
+      version:
+        type: string
+        default: ""
+      team_id:
+        description: Apple Developer team ID the .pkg must be signed by
+        type: string
+        default: ""
+      catalog:
+        type: string
+        default: ""
+      runner:
+        type: string
+        default: macos-26
+      app_client_id:
+        type: string
+        required: true
+      aws_role_arn:
+        type: string
+        default: ""
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      APP_PRIVATE_KEY:
+        required: true
+      BUCKET_ACCESS_KEY_ID:
+        required: false
+      BUCKET_SECRET_ACCESS_KEY:
+        required: false
+      DOWNLOAD_AUTHORIZATION:
+        description: Optional Authorization header value for the download (an internal artifact store)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: munki-repo-workflow-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write  # S3 OIDC role
+    steps:
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          token: ${{ steps.app.outputs.token }}
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install Munki
+        run: munki-repo-workflow/workflow-scripts/install-macos-tools.sh munki
+      - name: Download and check the installer
+        id: download
+        env:
+          URL: ${{ inputs.url }}
+          SHA256: ${{ inputs.sha256 }}
+          AUTHORIZATION: ${{ secrets.DOWNLOAD_AUTHORIZATION }}
+        run: |
+          case "$URL" in https://*) ;; *) echo "url must be https" >&2; exit 1 ;; esac
+          name=$(basename "${URL%%\?*}")
+          case "$name" in ""|.*|*/*) echo "no file name in the URL" >&2; exit 1 ;; esac
+          dir=$(mktemp -d "$RUNNER_TEMP/import.XXXXXX")
+          curl -fsSL --retry 3 ${AUTHORIZATION:+-H "Authorization: $AUTHORIZATION"} -o "$dir/$name" "$URL"
+          echo "$SHA256  $dir/$name" | shasum -a 256 -c -
+          echo "path=$dir/$name" >> "$GITHUB_OUTPUT"
+      - name: Commit as the App
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: munki-repo-workflow/workflow-scripts/git-identity.sh
+      - name: Bucket credentials (S3 role)
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Bucket credentials (keys)
+        if: inputs.aws_role_arn == ''
+        env:
+          KEY_ID: ${{ secrets.BUCKET_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.BUCKET_SECRET_ACCESS_KEY }}
+        run: munki-repo-workflow/workflow-scripts/bucket-credentials.sh
+      - name: Import
+        working-directory: repo
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          FILE: ${{ steps.download.outputs.path }}
+          NAME: ${{ inputs.name }}
+          VERSION: ${{ inputs.version }}
+          TEAM_ID: ${{ inputs.team_id }}
+          CATALOG: ${{ inputs.catalog }}
+        run: |
+          munki-repo-workflow import "$FILE" \
+            ${NAME:+--name "$NAME"} ${VERSION:+--version "$VERSION"} \
+            ${TEAM_ID:+--team-id "$TEAM_ID"} ${CATALOG:+--catalog "$CATALOG"}

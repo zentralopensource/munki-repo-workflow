@@ -1,0 +1,74 @@
+# Reusable: PR checks. Read-only; with read-only bucket credentials, every
+# installer location is checked against the bucket, else that part is
+# skipped (a PR from a fork gets no secrets).
+name: Check
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ubuntu-latest
+      aws_role_arn:
+        description: S3 only, a read-only role to assume with OIDC
+        type: string
+        default: ""
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      BUCKET_ACCESS_KEY_ID:
+        description: Read-only key
+        required: false
+      BUCKET_SECRET_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write  # S3 OIDC role
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Bucket credentials (S3 role)
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Check
+        working-directory: repo
+        env:
+          KEY_ID: ${{ secrets.BUCKET_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.BUCKET_SECRET_ACCESS_KEY }}
+          ROLE: ${{ inputs.aws_role_arn }}
+        run: |
+          if [ -n "$ROLE" ]; then
+            munki-repo-workflow check
+          elif [ -n "$KEY_ID" ] && [ -n "$SECRET" ]; then
+            AWS_ACCESS_KEY_ID="$KEY_ID" AWS_SECRET_ACCESS_KEY="$SECRET" munki-repo-workflow check
+          else
+            munki-repo-workflow check --no-bucket
+          fi

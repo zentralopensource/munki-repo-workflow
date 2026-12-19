@@ -1,0 +1,5 @@
+# installers live in the bucket only; catalogs are built by the jobs
+munki_repo/pkgs/
+munki_repo/catalogs/
+munki_repo/icons/_icon_hashes.plist
+.DS_Store

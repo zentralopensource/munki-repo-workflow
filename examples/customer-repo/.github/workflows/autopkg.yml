@@ -1,0 +1,30 @@
+name: AutoPkg
+on:
+  schedule:
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      recipes:
+        description: Override names separated by spaces (empty, every override)
+        required: false
+      seed_state:
+        description: Record the download state instead (one-off, after a migration)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  autopkg:
+    uses: zentralopensource/munki-repo-workflow/.github/workflows/autopkg.yml@RELEASE_COMMIT_SHA # vX.Y.Z
+    with:
+      recipes: ${{ inputs.recipes || '' }}
+      seed_state: ${{ inputs.seed_state || false }}
+      app_client_id: ${{ vars.MUNKI_APP_CLIENT_ID }}
+      # runner: zentral-mac-mini
+      # cache_dir: /Users/runner-example/AutoPkgCache
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.MUNKI_APP_PRIVATE_KEY }}
+      BUCKET_ACCESS_KEY_ID: ${{ secrets.BUCKET_PKGS_ACCESS_KEY_ID }}
+      BUCKET_SECRET_ACCESS_KEY: ${{ secrets.BUCKET_PKGS_SECRET_ACCESS_KEY }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

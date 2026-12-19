@@ -1,0 +1,78 @@
+# Reusable: publish on a push to main. Build the catalogs, check every
+# installer against one bucket listing, upload catalogs/, icons/ and
+# client_resources/, and ask Zentral to sync.
+name: Publish
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ubuntu-latest
+      aws_role_arn:
+        description: S3 only, the role to assume with OIDC (default, static keys from the secrets)
+        type: string
+        default: ""
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      BUCKET_ACCESS_KEY_ID:
+        required: false
+      BUCKET_SECRET_ACCESS_KEY:
+        required: false
+      ZENTRAL_API_TOKEN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: munki-repo-workflow-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write  # S3 OIDC role
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Bucket credentials (S3 role)
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Bucket credentials (keys)
+        if: inputs.aws_role_arn == ''
+        env:
+          KEY_ID: ${{ secrets.BUCKET_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.BUCKET_SECRET_ACCESS_KEY }}
+        run: munki-repo-workflow/workflow-scripts/bucket-credentials.sh
+      - name: Publish
+        working-directory: repo
+        env:
+          ZENTRAL_API_TOKEN: ${{ secrets.ZENTRAL_API_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: munki-repo-workflow catalogs publish

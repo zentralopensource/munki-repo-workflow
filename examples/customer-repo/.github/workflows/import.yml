@@ -1,0 +1,34 @@
+name: Import
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: HTTPS URL of the installer
+        required: true
+      sha256:
+        description: Its SHA-256
+        required: true
+      name:
+        required: false
+      version:
+        required: false
+      team_id:
+        description: Apple Developer team ID the .pkg must be signed by
+        required: false
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  import:
+    uses: zentralopensource/munki-repo-workflow/.github/workflows/import.yml@RELEASE_COMMIT_SHA # vX.Y.Z
+    with:
+      url: ${{ inputs.url }}
+      sha256: ${{ inputs.sha256 }}
+      name: ${{ inputs.name }}
+      version: ${{ inputs.version }}
+      team_id: ${{ inputs.team_id }}
+      app_client_id: ${{ vars.MUNKI_APP_CLIENT_ID }}
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.MUNKI_APP_PRIVATE_KEY }}
+      BUCKET_ACCESS_KEY_ID: ${{ secrets.BUCKET_PKGS_ACCESS_KEY_ID }}
+      BUCKET_SECRET_ACCESS_KEY: ${{ secrets.BUCKET_PKGS_SECRET_ACCESS_KEY }}

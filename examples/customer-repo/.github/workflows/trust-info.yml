@@ -1,0 +1,17 @@
+name: Trust info
+on:
+  workflow_dispatch:
+    inputs:
+      recipes:
+        description: Override names separated by spaces, e.g. Firefox.munki
+        required: true
+permissions:
+  contents: read
+jobs:
+  trust-info:
+    uses: zentralopensource/munki-repo-workflow/.github/workflows/trust-info.yml@RELEASE_COMMIT_SHA # vX.Y.Z
+    with:
+      recipes: ${{ inputs.recipes }}
+      app_client_id: ${{ vars.MUNKI_APP_CLIENT_ID }}
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.MUNKI_APP_PRIVATE_KEY }}

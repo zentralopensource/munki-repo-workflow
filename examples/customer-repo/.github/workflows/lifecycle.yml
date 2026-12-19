@@ -1,0 +1,15 @@
+name: Lifecycle
+on:
+  schedule:
+    - cron: "0 7 * * 2"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    uses: zentralopensource/munki-repo-workflow/.github/workflows/lifecycle.yml@RELEASE_COMMIT_SHA # vX.Y.Z
+    with:
+      app_client_id: ${{ vars.MUNKI_APP_CLIENT_ID }}
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.MUNKI_APP_PRIVATE_KEY }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

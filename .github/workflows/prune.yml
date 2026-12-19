@@ -1,0 +1,84 @@
+# Reusable: delete installers no pkginfo on main or on an open PR
+# references, after the grace period. Dry run by default: switch it off
+# once the reports look right.
+name: Prune
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+      runner:
+        type: string
+        default: ubuntu-latest
+      aws_role_arn:
+        description: S3 only, the prune role (list + delete under pkgs/) to assume with OIDC
+        type: string
+        default: ""
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      BUCKET_ACCESS_KEY_ID:
+        required: false
+      BUCKET_SECRET_ACCESS_KEY:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  prune:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: munki-repo-workflow-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read  # the open PRs' heads are referenced too
+      id-token: write  # S3 OIDC role
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+      - name: Check out munki-repo-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: munki-repo-workflow
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install munki-repo-workflow
+        working-directory: munki-repo-workflow
+        run: |
+          uv sync --locked --no-dev --no-editable
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Bucket credentials (S3 role)
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Bucket credentials (keys)
+        if: inputs.aws_role_arn == ''
+        env:
+          KEY_ID: ${{ secrets.BUCKET_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.BUCKET_SECRET_ACCESS_KEY }}
+        run: munki-repo-workflow/workflow-scripts/bucket-credentials.sh
+      - name: Prune
+        working-directory: repo
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          args=(--default-branch "${DEFAULT_BRANCH:-main}")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          munki-repo-workflow prune "${args[@]}"

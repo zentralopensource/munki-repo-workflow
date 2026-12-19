@@ -1,0 +1,3 @@
+# AutoPkg recipe repos, one per line (`autopkg repo-add` names or URLs)
+recipes
+homebysix-recipes

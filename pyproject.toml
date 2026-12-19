@@ -19,6 +19,7 @@ munki-repo-workflow = "munki_repo_workflow.cli:main"
 dev = [
     "moto[s3]>=5.1",
     "pytest>=8",
+    "pyyaml>=6.0.5",
     "ruff>=0.8",
 ]
 

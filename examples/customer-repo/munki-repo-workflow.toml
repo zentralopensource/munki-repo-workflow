@@ -1,0 +1,24 @@
+schema = "com.zentral.munki.config/v1"
+
+[bucket]
+url = "s3://example-munki/repo"          # the Munki repo root in the bucket
+endpoint_url = "https://<account id>.r2.cloudflarestorage.com"   # R2; leave out for S3
+region = "auto"                           # R2; the bucket's region on S3
+multipart_threshold_mb = 256
+
+[zentral]
+fqdn = "example.zentral.cloud"
+repository_id = 1
+api_token_secret = "ZENTRAL_API_TOKEN"
+
+[lifecycle]
+catalogs = ["production", "testing"]      # promoted towards the first; imports go to the last
+rollout_delay_days = 7
+shards = { modulo = 10, default = 0, tags = { Canary = 10 } }
+
+[prune]
+grace_days = 7
+max_deletes = 50
+
+[notify]
+slack_webhook_secret = "SLACK_WEBHOOK_URL"
