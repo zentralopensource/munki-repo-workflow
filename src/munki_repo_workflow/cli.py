@@ -13,6 +13,7 @@
     munki-repo-workflow check                        # PR checks (read-only)
     munki-repo-workflow lifecycle                    # promotion / pruning of pkgsinfo → PR
     munki-repo-workflow prune [--dry-run]            # delete unreferenced installers from the bucket
+    munki-repo-workflow bucket init [--dry-run]      # lifecycle rule, no public access
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -525,6 +526,28 @@ def cmd_prune(args):
     return 1 if result.errors else 0
 
 
+# --- bucket -----------------------------------------------------------------------
+
+def register_bucket(sub, p):
+    cmds = group(sub, "bucket", "the bucket's own settings (admins)")
+    init = command(cmds, "init", cmd_bucket_init,
+                   "abort unfinished uploads under pkgs/, block public access, report versioning",
+                   p.config, p.dry_run)
+    init.add_argument("--abort-days", type=int, default=7, help="days before an unfinished upload is aborted")
+
+
+def cmd_bucket_init(args):
+    from . import bucket
+    from .store import S3Store
+    store = store_from_config(load_config(args).bucket)
+    if not isinstance(store, S3Store):
+        log(f"{store}: a folder, nothing to set up")
+        return 0
+    for line in bucket.init(store, abort_days=args.abort_days, dry_run=args.dry_run).lines:
+        log(line)
+    return 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -539,7 +562,7 @@ def cmd_paths(args):
 # --- the parser -------------------------------------------------------------------
 
 REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_catalogs,
-              register_check, register_lifecycle, register_prune, register_paths)
+              register_check, register_lifecycle, register_prune, register_bucket, register_paths)
 
 
 def build_parser():
