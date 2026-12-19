@@ -11,6 +11,7 @@
     munki-repo-workflow catalogs build               # catalogs/ from pkgsinfo (makecatalogs -s)
     munki-repo-workflow catalogs publish             # build + inventory check + upload + Zentral sync
     munki-repo-workflow check                        # PR checks (read-only)
+    munki-repo-workflow lifecycle                    # promotion / pruning of pkgsinfo → PR
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -21,6 +22,7 @@ Exit status: 0 on success, 1 on failure.
 # next to its handlers; build_parser calls them in the order of REGISTRARS.
 
 import argparse
+import datetime
 import json
 import os
 import shlex
@@ -432,6 +434,52 @@ def cmd_check(args):
     return 1 if problems else 0
 
 
+# --- lifecycle --------------------------------------------------------------------
+
+def register_lifecycle(sub, p):
+    lc = command(sub, "lifecycle", cmd_lifecycle, "promote, roll out and prune pkgsinfo; clean the download state",
+                 p.config, p.dry_run, p.pr, p.notify, p.json)
+    lc.add_argument("--pr", action="store_true", help="commit the changes on lifecycle/<date> and open a PR")
+    lc.add_argument("--now", help="ISO date-time to run as (tests, replays)")
+
+
+def cmd_lifecycle(args):
+    from . import autopkg, lifecycle, notify
+    from .git import Git
+    from .github import propose
+    config = load_config(args)
+    now = datetime.datetime.fromisoformat(args.now) if args.now else datetime.datetime.now(datetime.UTC)
+    if now.utcoffset() is None:
+        now = now.replace(tzinfo=datetime.UTC)
+    if args.pr:
+        git = Git(config.root)
+        areas = [os.path.join(git.rel(config.munki_repo_path), "pkgsinfo"),
+                 git.rel(autopkg.Layout(config.root).state_dir)]
+        refuse_if_changed(git, *areas)
+    result = lifecycle.run(config, now=now, dry_run=args.dry_run, log=log)
+    for w in result.warnings:
+        log(f"warning: {w}")
+    body = lifecycle.pr_body(result, config.root)
+    notify.job_summary("### Lifecycle\n\n" + body)
+    emit_json(args, {"changes": [c.__dict__ for c in result.changes], "warnings": result.warnings,
+                     "state_deleted": result.state_deleted})
+    if not args.pr or args.dry_run:
+        return 0
+    paths = sorted(git.changes(*areas))
+    if not paths:
+        log("nothing to change")
+        return 0
+    day = now.strftime("%Y-%m-%d")
+    pr = propose(git, github(args), branch=f"lifecycle/{day}", base=git.current_branch(), paths=paths,
+                 title=f"Lifecycle {day}", body=body, kind="lifecycle", key="lifecycle", log=log)
+    if pr:
+        send_slack(config, notify.slack_message(
+            f":recycle: Lifecycle PR #{pr['number']}",
+            [f"{len(result.edited)} pkginfo changes, {len(result.state_deleted)} download-state entries removed",
+             pr.get("html_url", "")]), args)
+    return 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -446,7 +494,7 @@ def cmd_paths(args):
 # --- the parser -------------------------------------------------------------------
 
 REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_catalogs,
-              register_check, register_paths)
+              register_check, register_lifecycle, register_paths)
 
 
 def build_parser():
