@@ -41,10 +41,15 @@ munki_repo/pkgsinfo/  icons/  client_resources/
    | `BUCKET_READ_*` | check | read, list |
    | `BUCKET_PRUNE_*` | prune | delete `pkgs/`, list |
 
-3. **A GitHub App** with contents and pull requests read/write, installed on
-   the repo: its client ID in the `MUNKI_APP_CLIENT_ID` variable, its
-   private key in the `MUNKI_APP_PRIVATE_KEY` secret. PRs it opens start the
-   `check` workflow (PRs opened with `GITHUB_TOKEN` would not).
+3. **This repo's own GitHub App,** never one shared with another customer:
+   - Contents and Pull requests read & write;
+   - installed on this repo only ("Only select repositories");
+   - its client ID in the `MUNKI_APP_CLIENT_ID` variable, its private key
+     in the `MUNKI_APP_PRIVATE_KEY` secret.
+
+   PRs it opens start the `check` workflow; PRs opened with `GITHUB_TOKEN`
+   would not. Its key can make tokens for every repo the App is installed
+   on, hence one App per customer.
 4. **Zentral and Slack:** `ZENTRAL_API_TOKEN` (sync permission on the
    repository) and `SLACK_WEBHOOK_URL` secrets.
 5. **Branch protection** on `main`: require the `check` workflow.

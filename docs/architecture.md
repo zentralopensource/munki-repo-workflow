@@ -248,8 +248,18 @@ All the callers are in [examples/customer-repo](../examples/customer-repo/).
 
 - **A GitHub App opens the PRs, not `GITHUB_TOKEN`.** GitHub doesn't start
   workflows (such as `check`) for events created with `GITHUB_TOKEN`, so bot
-  PRs would go untested. The App token also scopes the bot to the customer
-  repo.
+  PRs would go untested.
+- **One GitHub App per customer, never shared.** An App's private key can
+  make tokens for every repo the App is installed on, and anyone who can
+  push a workflow to a repo holding the key can read it. So each customer
+  repo has its own App:
+  - installed on that repo only ("Only select repositories");
+  - with Contents and Pull requests read & write;
+  - its key only in that repo's secrets.
+
+  A leaked key then reaches only that customer's repo. Each job's token is
+  narrower still: `create-github-app-token` with no `owner` or
+  `repositories` scopes it to the current repository.
 - **One `concurrency` group per customer repo** for every job that writes to
   the bucket or the cache.
 - **Bucket credentials:**
@@ -335,5 +345,5 @@ client already runs with that setting.
    CloudFront where the customer is on AWS anyway?
 4. Should `publish` also upload `pkgsinfo/` (Zentral falls back to it when
    `catalogs/all` is missing), or only catalogs?
-5. GitHub App: one shared Zentral app installed per customer repo, or one
-   app per customer?
+5. ~~GitHub App: shared, or one per customer?~~ **One per customer, never
+   shared** (section 4).
