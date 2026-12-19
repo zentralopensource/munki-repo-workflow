@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # "Tests" is the check main's ruleset requires: keep the name.
+    name: Tests
+    # macOS: the tests run the real AutoPkg, Munki, pkgutil, pkgbuild,
+    # hdiutil and xattrs (tests/macos.py). Free on hosted runners for a
+    # public repo.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No python-version: uv takes it from .python-version, the one place to
+      # change each October.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Install AutoPkg and Munki (the pinned versions, as the reusable workflows do)
+        run: |
+          workflow-scripts/install-macos-tools.sh autopkg munki
+          /usr/local/bin/autopkg version
+          /usr/local/munki/makepkginfo --version
+
+      - name: Install (from uv.lock, which must be up to date)
+        run: |
+          uv sync --locked
+          uv run python --version
+
+      - name: Lint
+        run: uv run ruff check src tests experiments/real-bucket
+
+      # The AutoPkg shim runs in AutoPkg's own Python (3.10 in 2.9) in these tests.
+      - name: Tests (every real tool required, none skipped)
+        env:
+          MUNKI_REPO_WORKFLOW_REQUIRE_TOOLS: "1"
+        run: uv run pytest -q
+
+      - name: Build the wheel and check the AutoPkg processor ships in it
+        run: |
+          uv build --wheel --out-dir dist
+          python3 - <<'EOF'
+          import glob, zipfile
+          names = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          for needed in ("munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py",
+                         "munki_repo_workflow/autopkg_recipes/SharedProcessors/SharedProcessors.recipe"):
+              assert needed in names, f"{needed} missing from the wheel"
+          print("\n".join(sorted(names)))
+          EOF
