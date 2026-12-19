@@ -12,6 +12,7 @@
     munki-repo-workflow catalogs publish             # build + inventory check + upload + Zentral sync
     munki-repo-workflow check                        # PR checks (read-only)
     munki-repo-workflow lifecycle                    # promotion / pruning of pkgsinfo → PR
+    munki-repo-workflow prune [--dry-run]            # delete unreferenced installers from the bucket
 
 Human-readable progress goes to stderr; --json results go to stdout.
 Exit status: 0 on success, 1 on failure.
@@ -480,6 +481,50 @@ def cmd_lifecycle(args):
     return 0
 
 
+# --- prune ------------------------------------------------------------------------
+
+def register_prune(sub, p):
+    prune = command(sub, "prune", cmd_prune, "delete installers no pkginfo on main or an open PR references",
+                    p.config, p.dry_run, p.notify, p.json)
+    prune.add_argument("--ref", action="append", help="git refs to read instead of origin/main + open PRs "
+                                                      "(the first is the default branch)")
+    prune.add_argument("--default-branch", default="main", help="default: main")
+    prune.add_argument("--no-open-prs", action="store_true", help="only the default branch (no GitHub token)")
+    prune.add_argument("--grace-days", type=int, help="overrides the config")
+    prune.add_argument("--max-deletes", type=int, help="overrides the config")
+
+
+def cmd_prune(args):
+    from . import notify, prune
+    from .git import Git
+    from .github import GitHub
+    config = load_config(args)
+    git = Git(config.root)
+    refs = list(args.ref or [])
+    if not refs:
+        branch = args.default_branch
+        git.fetch(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        refs = [f"refs/remotes/origin/{branch}"]
+        if not args.no_open_prs:
+            shas = [pr["head"]["sha"] for pr in GitHub.from_env(required=True).open_pulls()]
+            if shas:
+                git.fetch(*shas)
+            refs += shas
+    pkgsinfo_path = os.path.join(git.rel(config.munki_repo_path), "pkgsinfo")
+    result = prune.prune(git, store_from_config(config.bucket), pkgsinfo_path, refs,
+                         args.grace_days or config.prune.grace_days, args.max_deletes or config.prune.max_deletes,
+                         dry_run=args.dry_run, log=log)
+    notify.job_summary(prune.report(result, args.dry_run))
+    if not args.dry_run and (result.deleted or result.errors):
+        send_slack(config, notify.slack_message(
+            ":wastebasket: Munki bucket pruned", [f"{len(result.deleted)} installers deleted"],
+            ok=not result.errors, sections=[("Not deleted", [f"{k}: {e}" for k, e in result.errors.items()])]), args)
+    emit_json(args, {"refs": result.refs, "candidates": [o.key for o in result.candidates],
+                     "in_grace": [o.key for o in result.in_grace], "missing": result.missing,
+                     "deleted": result.deleted, "errors": result.errors})
+    return 1 if result.errors else 0
+
+
 # --- paths ------------------------------------------------------------------------
 
 def register_paths(sub, p):
@@ -494,7 +539,7 @@ def cmd_paths(args):
 # --- the parser -------------------------------------------------------------------
 
 REGISTRARS = (register_config, register_installer, register_autopkg, register_import, register_catalogs,
-              register_check, register_lifecycle, register_paths)
+              register_check, register_lifecycle, register_prune, register_paths)
 
 
 def build_parser():
@@ -514,12 +559,13 @@ def main(argv=None):
     from .git import GitError
     from .github import GitHubError
     from .importer import ImporterError
+    from .prune import PruneError
 
     args = build_parser().parse_args(argv)
     try:
         status = args.func(args)
     except (config_mod.ConfigError, InstallerError, StoreError, AutoPkgError, CatalogError, GitError, GitHubError,
-            ImporterError, RuntimeError) as e:
+            ImporterError, PruneError, RuntimeError) as e:
         log(f"error: {e}")
         status = 1
     except Exception as e:
