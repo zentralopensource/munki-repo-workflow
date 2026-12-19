@@ -2,9 +2,28 @@ import hashlib
 import os
 import plistlib
 
+import macos
 import pytest
 
 BUCKET = "munki-test"
+
+
+# --- real tools ------------------------------------------------------------------
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "requires(*tools): runs real tools: macos, autopkg, munki (tests/macos.py)")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    """Skip a test whose tools are missing, or fail it when they're required
+    (MUNKI_REPO_WORKFLOW_REQUIRE_TOOLS, set in CI)."""
+    reasons = [f"{tool}: {macos.missing(tool)}" for mark in item.iter_markers("requires") for tool in mark.args
+               if macos.missing(tool)]
+    if reasons:
+        if os.environ.get(macos.REQUIRE_ENV):
+            pytest.fail(f"required tools missing ({macos.REQUIRE_ENV} is set): {'; '.join(reasons)}")
+        pytest.skip("; ".join(reasons))
 
 
 @pytest.fixture

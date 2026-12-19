@@ -7,6 +7,10 @@ pkginfo and the local repo after each case.
     AUTOPKG="/usr/local/bin/autopkg" python3 -I run_cases.py file
     AUTOPKG="<venv>/bin/python -E -s <src>/Code/autopkg" python3 -I run_cases.py s3
 
+The processor is the library's S3Uploader shim, which runs the
+munki-repo-workflow CLI: $MUNKI_REPO_WORKFLOW_CLI, default .venv/bin/munki-repo-workflow
+in this repo (`uv sync`). Its bucket comes from a config file in the work dir.
+
 Store "file": a local folder stands in for the bucket.
 Store "s3": a local S3 server at $S3_ENDPOINT (default http://127.0.0.1:5055,
 e.g. `moto_server -p 5055`), bucket munki-test. Dummy credentials.
@@ -33,6 +37,7 @@ POST = "com.zentral.autopkg.SharedProcessors/S3Uploader"
 RECIPE = "S3UploaderTest.munki"
 # Small pkgs go up as one PutObject, the big one as multipart.
 THRESHOLD_MB = 10
+CLI = os.environ.get("MUNKI_REPO_WORKFLOW_CLI") or os.path.join(REPO_ROOT, ".venv", "bin", "munki-repo-workflow")
 
 AWS_ENV = dict(
     AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test", AWS_DEFAULT_REGION="us-east-1",
@@ -65,17 +70,25 @@ def setup():
     prefs = {
         "MUNKI_REPO": REPO,
         "CACHE_DIR": os.path.join(W, "cache"),
-        "RECIPE_SEARCH_DIRS": [os.path.join(HERE, "recipes"), os.path.join(REPO_ROOT, "autopkg", "recipes")],
+        "RECIPE_SEARCH_DIRS": [os.path.join(HERE, "recipes"),
+                               os.path.join(REPO_ROOT, "src", "munki_repo_workflow", "autopkg_recipes")],
         "RECIPE_OVERRIDE_DIRS": [os.path.join(W, "overrides")],
         "FAIL_RECIPES_WITHOUT_TRUST_INFO": False,
-        "MUNKI_S3_URL": url,
-        "MUNKI_S3_MULTIPART_THRESHOLD_MB": str(THRESHOLD_MB),
+        "MUNKI_REPO_WORKFLOW_CLI": CLI,
+        "MUNKI_REPO_WORKFLOW_CONFIG": write_config("config.toml", url),
     }
-    if STORE == "s3":
-        prefs["MUNKI_S3_ENDPOINT_URL"] = S3_ENDPOINT
     with open(os.path.join(W, "prefs.plist"), "wb") as f:
         plistlib.dump(prefs, f)
     return url
+
+
+def write_config(name, url):
+    path = os.path.join(W, name)
+    endpoint = f'endpoint_url = "{S3_ENDPOINT}"\n' if STORE == "s3" else ""
+    with open(path, "w") as f:
+        f.write(f'schema = "com.zentral.munki.config/v1"\n[bucket]\nurl = "{url}"\n{endpoint}'
+                f"multipart_threshold_mb = {THRESHOLD_MB}\n")
+    return path
 
 
 def build_pkg(version, payload_bytes, tag):
@@ -135,7 +148,7 @@ def run(case, pkg, extra=()):
         uploader=[row.get("status") for row in summary.get("s3_uploader_summary_result", {}).get("data_rows", [])],
         failures=[f.get("message", "").strip().splitlines()[-1][:160] for f in rep.get("failures", [])],
         uploader_log=[l.strip() for l in p.stdout.splitlines() if l.strip().startswith("S3Uploader") or
-                      "Stored:" in l or "Already present" in l or "nothing to upload" in l.lower()],
+                      "stored:" in l or "already present:" in l or "nothing to upload" in l.lower()],
         pkginfos=pkginfos(), local_pkgs=local_pkgs(), store=store_keys(),
     )
     if p.returncode != 0 and not r["failures"]:
@@ -176,9 +189,10 @@ def main():
     run("4 re-import after rejected PR", small_v1)
     run("5 same version, rebuilt pkg", rebuilt_v1)
     if STORE == "file":
-        bad = ["-k", f"MUNKI_S3_URL=file:///nonexistent-{os.getpid()}/repo"]
+        bad_url = f"file:///nonexistent-{os.getpid()}/repo"
     else:
-        bad = ["-k", "MUNKI_S3_URL=s3://no-such-bucket-munki/repo"]
+        bad_url = "s3://no-such-bucket-munki/repo"
+    bad = ["-k", f"MUNKI_REPO_WORKFLOW_CONFIG={write_config('bad-config.toml', bad_url)}"]
     run("6 store unavailable", small_v3, bad)
     inv = inventory_check()
 

@@ -16,7 +16,7 @@ import json
 import os
 import sys
 
-from . import __version__
+from . import __version__, autopkg_recipes_dir
 from . import config as config_mod
 from .installer import InstallerError, put_installers
 from .store import StoreError, open_store
@@ -159,9 +159,20 @@ def cmd_installer_put(args):
     return 0
 
 
+# --- paths ------------------------------------------------------------------------
+
+def register_paths(sub, p):
+    command(sub, "paths", cmd_paths, "print the paths this install ships, as JSON")
+
+
+def cmd_paths(args):
+    print(json.dumps({"autopkg_recipes": autopkg_recipes_dir()}, indent=2))
+    return 0
+
+
 # --- the parser -------------------------------------------------------------------
 
-REGISTRARS = (register_config, register_installer)
+REGISTRARS = (register_config, register_installer, register_paths)
 
 
 def build_parser():

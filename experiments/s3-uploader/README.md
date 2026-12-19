@@ -1,8 +1,8 @@
 # Experiment: `S3Uploader` post-processor
 
-Runs the [`S3Uploader`](../../autopkg/recipes/SharedProcessors/S3Uploader.py)
+Runs the [`S3Uploader`](../../src/munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py)
 post-processor end to end without downloading anything. Results and context:
-[docs/ci-design.md](../../docs/ci-design.md#experiment-s3uploader).
+[docs/design.md](../../docs/design.md#experiment-s3uploader).
 
 What the harness does:
 

@@ -18,7 +18,7 @@ plutil -insert FAIL_RECIPES_WITHOUT_TRUST_INFO -bool true $P
 plutil -insert RECIPE_OVERRIDE_DIRS -array $P
 plutil -insert RECIPE_OVERRIDE_DIRS.0 -string "$HERE/fixtures/RecipeOverrides" $P
 plutil -insert RECIPE_SEARCH_DIRS -array $P
-plutil -insert RECIPE_SEARCH_DIRS.0 -string "$ROOT/autopkg/recipes" $P
+plutil -insert RECIPE_SEARCH_DIRS.0 -string "$ROOT/src/munki_repo_workflow/autopkg_recipes" $P
 plutil -insert RECIPE_SEARCH_DIRS.1 -string "$HERE/s3-uploader/recipes" $P
 
 # Parent recipes of the fixtures (dockutil, AppCleaner, Shottr). repo-add
