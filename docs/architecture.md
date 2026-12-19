@@ -1,17 +1,16 @@
 # Architecture proposal: one Munki pipeline for every Zentral customer
 
-Status: **proposal**, 2026-11-17. It builds on [design.md](design.md)
-and on the prototypes in this repo:
-
-- [`S3Uploader`](../autopkg/recipes/SharedProcessors/S3Uploader.py)
-- [`run_autopkg.py`](../autopkg/run_autopkg.py)
-- the [experiments](../experiments/)
+Status: **implemented in v0.1** (not released yet), 2026-12-19; proposed
+2026-11-17. It builds on [design.md](design.md) and on the
+[experiments](../experiments/). The prototypes it started from, the
+`S3Uploader` processor and the two-pass wrapper, are now the library's
+[`S3Uploader` shim](../src/munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py)
+and [`autopkg run`](../src/munki_repo_workflow/autopkg.py).
 
 ## Goals
 
-- **One implementation**, shared by our own repo and every customer repo.
-  Today each repo carries its own copy of `autopkg_tools.py`, `lifecycle.py`
-  and the workflows.
+- **One implementation**, shared by every customer repo, instead of a copy
+  of the scripts and workflows in each.
 - **Thin customer repos:** configuration, overrides and pkgsinfo. No code.
 - **Git holds the metadata** (pkgsinfo, overrides, download state), **one
   bucket holds the installers and catalogs**, and Zentral serves them.
@@ -59,6 +58,22 @@ One Python package (`munki_repo_workflow`, CLI `munki-repo-workflow`) in its own
 **public** repo, `zentralopensource/munki-repo-workflow`. It's installed in its own venv
 on the runners, separate from AutoPkg's bundled Python.
 
+**Python: we run the newest, through uv.**
+
+- Everything runs on the newest Python release, the one in the library's
+  `.python-version` (3.15 today). uv creates the venvs with it on the
+  runners, the Mac mini and admins' Macs, so nothing depends on the Python
+  the OS or the runner image ships.
+- `requires-python` stays at 3.11, the oldest the code works on; ruff
+  targets 3.11 so newer syntax gets flagged. It goes up when 3.11 reaches
+  end of life (October 2027), or sooner if a newer feature is worth it.
+- CI tests only the version we run, from `.python-version`; its `Tests`
+  check is required on `main`. Each October one PR moves `.python-version`
+  and the install to the new release.
+- The exception is the `S3Uploader` shim (section 2): AutoPkg imports it into
+  its own bundled Python (3.10 in AutoPkg 2.9). It stays a few lines long,
+  ruff targets 3.10 for it, and CI compiles it on 3.10.
+
 **Public, installed from pinned downloads:**
 
 - **Releases:** a tag `vX.Y.Z` builds a pure-Python wheel and a
@@ -66,8 +81,9 @@ on the runners, separate from AutoPkg's bundled Python.
   its dependencies, generated with `uv pip compile --generate-hashes`). Both
   are attached to the GitHub release, with a build-provenance attestation
   (`actions/attest-build-provenance`, checked with `gh attestation verify`).
-- **Install:** `pip install --require-hashes -r requirements.lock` into a
-  venv. The lock file pins the wheel itself by URL and hash:
+- **Install:** `uv venv --python 3.15`, then
+  `uv pip install --require-hashes -r requirements.lock` into it. The lock
+  file pins the wheel itself by URL and hash:
 
   ```
   munki-repo-workflow @ https://github.com/zentralopensource/munki-repo-workflow/releases/download/v1.2.0/munki_repo_workflow-1.2.0-py3-none-any.whl \
@@ -76,40 +92,53 @@ on the runners, separate from AutoPkg's bundled Python.
 
   No PyPI account and no private-repo token on the runners. It's the same
   pattern as the current workflows' pinned AWS CLI and Munki downloads.
-- **Admins** install the same wheel locally with `uv tool install <wheel
-  URL>`.
+- **Admins** install the same wheel locally with
+  `uv tool install --python 3.15 <wheel URL>`.
 - **Public means generic:** no customer names, URLs, bucket names or
   credentials in the library, its tests or its examples. Everything
   customer-specific lives in the customer repo's `munki-repo-workflow.toml` and
   secrets.
 
-| Module | Does | Comes from |
-| --- | --- | --- |
-| `config` | reads `munki-repo-workflow.toml` (schema `com.zentral.munki.config/v1`): bucket, catalogs, shards, delays, grace periods, notifications | new |
-| `store` | the bucket: create-only put (single PUT / multipart), HEAD checks, listing, delete; S3 and R2 through boto3; a folder store for tests | `S3Uploader` prototype |
-| `installer` | puts an installer under `pkgs/<dir>/<sha256>/<file>` and rewrites `installer_item_location` / `uninstaller_item_location` in the pkginfo | `S3Uploader` prototype |
-| `downloadstate` | schema `com.zentral.autopkg.download/v1`: read/write entries, restore (sparse file + `.info.json` + xattrs), save, clean-up (keep the newest entry per recipe and file) | `run_autopkg.py` |
-| `autopkg` | writes AutoPkg prefs, adds recipe repos, runs the two-pass loop (pending marker, guards), parses reports, verifies and updates trust info | `run_autopkg.py`, `setup.sh` |
-| `vcs` | one branch per app and version, commit, push, open/update PRs, close a superseded PR, PR body from the run report | existing `autopkg_tools.py` |
-| `catalogs` | `makecatalogs -s`, inventory check against one bucket listing, publishes `catalogs/`, `icons/`, `client_resources/`, calls Zentral's sync API | existing `sync-repo.yml` |
-| `lifecycle` | catalog promotion (`testing` → `production`), shard rollout, pruning of old pkgsinfo. **Never deletes installers** (the prune does) | existing `lifecycle.py` |
-| `prune` | referenced set from `main` + open PR heads, grace period, max deletes per run, dry-run report | new |
-| `importer` | manual and internal imports: `makepkginfo` + `installer` + PR, the same path as AutoPkg | new |
-| `notify` | Slack, GitHub job summary | existing `autopkg_tools.py` |
+| Module | Does |
+| --- | --- |
+| `config` | reads `munki-repo-workflow.toml` (schema `com.zentral.munki.config/v1`): bucket, Zentral, catalogs, shards, delays, grace periods, notifications |
+| `store` | the bucket: create-only put (single PUT / multipart), HEAD checks, listing, overwrite (catalogs, icons), delete (prune); S3 and R2 through boto3; a folder store for tests |
+| `installer` | puts an installer under `pkgs/<dir>/<sha256>/<file>` and rewrites `installer_item_location` / `uninstaller_item_location` in the pkginfo |
+| `downloadstate` | schema `com.zentral.autopkg.download/v1`: read/write entries, restore (sparse file + `.info.json` + xattrs), save, clean-up (keep the newest entry per recipe and file) |
+| `autopkg` | writes AutoPkg prefs, adds recipe repos, runs the two-pass loop (pending marker, guards), parses reports, seed-state, verifies and updates trust info |
+| `git`, `github` | one branch per app and version, commit, push, open/update PRs found by a marker in their body, close a superseded PR |
+| `catalogs` | what `makecatalogs -s` does, in Python (compared with Munki's own in the tests), inventory check against one bucket listing, publishes `catalogs/`, `icons/`, `client_resources/`, calls Zentral's sync API and waits for its task |
+| `check` | PR checks: pkginfo, catalogs, shards, installer locations in the bucket, download state |
+| `lifecycle` | catalog promotion (`testing` → `production`), shard rollout, pruning of old pkgsinfo, download-state clean-up. **Never deletes installers** (the prune does) |
+| `prune` | referenced set from `main` + open PR heads, grace period, max deletes per run, dry-run report |
+| `importer` | manual and internal imports: `makepkginfo` + `installer` + PR, the same path as AutoPkg |
+| `bucket` | `bucket init`: abort-unfinished-uploads rule, public access block (S3), versioning report |
+| `notify` | Slack, GitHub job summary |
+| `pkginfo` | reading pkgsinfo, Munki's version comparison, installer locations |
 
 CLI, one command per job:
 
 ```
+munki-repo-workflow config check                # validate munki-repo-workflow.toml
+munki-repo-workflow installer put --pkginfo P   # what the S3Uploader shim runs
 munki-repo-workflow autopkg setup               # prefs + recipe repos (replaces setup.sh)
 munki-repo-workflow autopkg run [RECIPE…]       # two-pass run, branches, PRs
 munki-repo-workflow autopkg seed-state          # one-off: record state for downloads already imported
-munki-repo-workflow autopkg trust-info update   # trust-info PR
+munki-repo-workflow autopkg trust-info update R # trust-info PR
+munki-repo-workflow autopkg trust-info verify   # every override's trust info
 munki-repo-workflow import FILE --name …        # manual / internal installer → PR
+munki-repo-workflow catalogs build              # catalogs/ from pkgsinfo, like makecatalogs -s
 munki-repo-workflow catalogs publish            # build + inventory check + upload + Zentral sync
-munki-repo-workflow lifecycle                   # promotion / pruning PR
+munki-repo-workflow lifecycle [--pr]            # promotion / pruning PR
 munki-repo-workflow prune [--dry-run]           # bucket clean-up
 munki-repo-workflow check                       # PR checks: pkginfo, schema, locations exist
+munki-repo-workflow bucket init [--dry-run]     # the bucket's own settings (admins)
 ```
+
+Each command group registers its own subparser (`register_<group>` in
+`cli.py`); the options several commands share (`--config`, `--json`,
+`--no-pr`, the AutoPkg prefs and command) are defined once as argparse
+parent parsers.
 
 ### 2. AutoPkg processor: a shim
 
@@ -173,10 +202,15 @@ slack_webhook_secret = "SLACK_WEBHOOK_URL"
 The library repo hosts reusable workflows (`workflow_call`). Public
 reusable workflows can be called from private customer repos without extra
 access. A customer workflow pins the **commit SHA** of a release (tags can be
-moved), with the tag as a comment, as our workflows already do for actions. The
-workflow at that release installs the wheel of the same release from its
-pinned lock file. One pin in the customer repo thus fixes both the workflow
-and the library.
+moved), with the tag as a comment, as our workflows already do for actions.
+Each reusable workflow checks out the library at its own commit
+(`job.workflow_repository`, `job.workflow_sha`) and installs it with
+`uv sync --locked --no-dev`: the code of that commit, and dependencies
+pinned with their hashes in `uv.lock`. One pin in the customer repo thus
+fixes both the workflow and the library, and a branch of the library can be
+tried from a customer repo before it's released. The release's wheel and
+`requirements.lock` are for installs outside the workflows (admins, the Mac
+mini).
 
 ```yaml
 # .github/workflows/autopkg.yml in the customer repo
@@ -187,18 +221,29 @@ on:
 jobs:
   autopkg:
     uses: zentralopensource/munki-repo-workflow/.github/workflows/autopkg.yml@<commit sha> # v1.2.0
-    with: {recipes: "${{ inputs.recipes }}", runner: "zentral-mac-mini"}
-    secrets: inherit
+    with:
+      recipes: ${{ inputs.recipes || '' }}
+      runner: zentral-mac-mini
+      app_client_id: ${{ vars.MUNKI_APP_CLIENT_ID }}
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.MUNKI_APP_PRIVATE_KEY }}
+      BUCKET_ACCESS_KEY_ID: ${{ secrets.BUCKET_PKGS_ACCESS_KEY_ID }}
+      BUCKET_SECRET_ACCESS_KEY: ${{ secrets.BUCKET_PKGS_SECRET_ACCESS_KEY }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 ```
+
+Secrets are passed by name, one set of bucket keys per job (no
+`secrets: inherit`): each job gets only the access its row below allows.
+All the callers are in [examples/customer-repo](../examples/customer-repo/).
 
 | Workflow | Trigger | Runner | Credentials |
 | --- | --- | --- | --- |
 | `autopkg` | schedule, dispatch | Mac mini (hosted fallback) | bucket write `pkgs/` only, GitHub App |
-| `publish` | push to `main` (pkgsinfo, icons) | any | bucket write `catalogs/` `icons/` `client_resources/`, Zentral token |
+| `publish` | push to `main` (pkgsinfo, icons) | any (no Munki needed) | bucket write `catalogs/` `icons/` `client_resources/`, Zentral token |
 | `lifecycle` | weekly | any | GitHub App (opens a PR) |
 | `prune` | weekly | any | bucket list + delete `pkgs/` |
 | `trust-info` | dispatch | Mac mini | GitHub App |
-| `import` | dispatch, `repository_dispatch` from internal project CI | Mac mini | bucket write `pkgs/`, GitHub App |
+| `import` | dispatch (URL + SHA-256), `repository_dispatch` from internal project CI through a caller | Mac mini | bucket write `pkgs/`, GitHub App |
 | `check` | pull request | hosted | bucket **read** only (inventory) |
 
 - **A GitHub App opens the PRs, not `GITHUB_TOKEN`.** GitHub doesn't start
@@ -226,29 +271,30 @@ jobs:
 
 - **PR body** generated from the run report: version, catalog, bucket key,
   SHA-256, signature check, download change.
-- **Claude skills** `munki-update-review` and `munki-lifecycle` move from
-  the current repo's `.claude/skills/` into an org plugin, `munki-repo-workflow`. Every customer
-  repo then gets them, reading the same reports.
-- **Notifications:** Slack summary per run (as today) and the GitHub job
-  summary.
+- **Claude skills** to review the update PRs and apply the lifecycle,
+  shipped as a plugin, `munki-repo-workflow`. Every customer repo gets
+  them, reading the same reports.
+- **Notifications:** Slack summary per run and the GitHub job summary.
 - **Monitoring:** failed scheduled runs, runner offline, Mac mini disk
   space, and a weekly "days since last successful run" check.
 
 ### 7. Other pieces we need
 
-- **Template repo** `zentralopensource/munki-repo-template` for new customers (like
-  `santa-lockdown-template`): config, empty folders, caller workflows,
-  README.
-- **Bucket bootstrap** (`munki-repo-workflow bucket init` or a Terraform module):
-  - lifecycle rule for abandoned multipart uploads
-  - no public access
-  - CloudFront (S3) or Zentral signing key setup
+- **Template repo** for new customer repos: config, empty folders, caller
+  workflows, README. Its content is in
+  [examples/customer-repo](../examples/customer-repo/).
+- **Bucket bootstrap** (`munki-repo-workflow bucket init`, done; or a Terraform module):
+  - lifecycle rule for abandoned multipart uploads under `pkgs/` (R2 also
+    aborts them after 7 days by default)
+  - no public access (S3's public access block; R2 has no such API, its
+    buckets are private unless a public domain is turned on)
+  - CloudFront (S3) or Zentral signing key setup: not done, per Zentral setup
 - **Credential broker** (only if R2 and OIDC-like credentials are wanted):
   a Cloudflare Worker, deployed once, serving every customer bucket.
-- **Library tests:**
-  - unit tests with a folder store and moto
-  - the experiments in this repo as end-to-end tests on a macOS runner (two
-    small real downloads)
+- **Library tests** on a hosted macOS runner: the real AutoPkg, Munki,
+  pkgutil and xattrs, with a local vendor server and installers built by
+  the tests; the services (bucket, GitHub, Zentral, Slack) faked with moto
+  and stand-ins.
 - **Releases:** semver tags, wheel + hashed lock file + attestation per
   release (section 1). Customer repos pin the release commit SHA, and
   Dependabot (`github-actions` ecosystem) proposes the bumps as PRs.
@@ -261,8 +307,8 @@ jobs:
 
 ## Migrating an existing git-LFS repo
 
-The steps, and above all their order, are written up per repo. The rule
-that matters for every repo: **stop any `aws s3 sync --delete` from a git
+The steps, and above all their order, depend on the repo. The rule that
+matters for every repo: **stop any `aws s3 sync --delete` from a git
 checkout before the first upload by the new pipeline**, or it deletes the
 new hash-keyed installers. After that, old and new layouts coexist: new
 installers go to hash keys, old pkginfo keep their old locations, and Munki
@@ -271,9 +317,9 @@ doesn't care.
 ## Open questions
 
 1. ~~Public or private?~~ **Public** (`zentralopensource/munki-repo-workflow`), installed
-   from pinned release downloads (section 1). Still to decide: the license.
-2. One Mac mini for several customers (separate runner users), or one per
-   customer when a contract requires it?
+   from pinned release downloads (section 1), under the Apache License 2.0.
+2. One Mac mini for several customer repos (separate runner users), or one
+   per repo?
 3. R2 for every customer (no egress fees, credential broker), or S3 +
    CloudFront where the customer is on AWS anyway?
 4. Should `publish` also upload `pkgsinfo/` (Zentral falls back to it when

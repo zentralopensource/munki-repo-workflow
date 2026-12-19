@@ -2,7 +2,7 @@
 
 Checks whether an empty AutoPkg cache can be made "warm" from AutoPkg 3.0's
 `.info.json` sidecars alone, without the downloads. Results and context:
-[docs/ci-design.md](../../docs/ci-design.md#experiment-sparse-placeholders).
+[docs/design.md](../../docs/design.md#experiment-sparse-placeholders).
 
 ```bash
 experiments/setup.sh                               # shared prefs + recipe repos

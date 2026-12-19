@@ -145,13 +145,20 @@ a bad object into a failed install.
 | Who | Credentials | Allowed | Not allowed |
 | --- | --- | --- | --- |
 | Zentral (monolith) | its own key or role | `GetObject`, `ListBucket`, `GetBucketLocation` (as in Zentral's backend README) | any write |
-| AutoPkg run, manual import, internal items (Mac mini) | OIDC role, scheduled/dispatched workflows on `main` only | `PutObject` on `pkgs/*`; `GetObject` on `pkgs/*` (needed for HEAD); `ListBucket` (without it a HEAD on a missing key returns 403 instead of 404, and the processor stops); `AbortMultipartUpload` (`s3 cp` aborts when the key exists) | `DeleteObject`; any write to `catalogs/`, `icons/` |
+| AutoPkg run, manual import, internal items (Mac mini) | OIDC role, scheduled/dispatched workflows on `main` only | `PutObject` on `pkgs/*`; `GetObject` on `pkgs/*` (needed for HEAD); `ListBucket`; `AbortMultipartUpload` (the store aborts a multipart upload that fails or gets a 412) | `DeleteObject`; any write to `catalogs/`, `icons/` |
 | Build (push to `main`) | OIDC role, `main` only | `PutObject` on `catalogs/*`, `icons/*`, `client_resources/*`; `ListBucket` for the inventory check | any write to `pkgs/` |
 | Prune (weekly) | OIDC role, `main` only | `ListBucket`, `DeleteObject` on `pkgs/*` | `PutObject` |
 | Humans | console/admin, break-glass | everything, logged | routine use |
 
 Further rules:
 
+- **Every role gets `ListBucket`** (on R2, `ListObjectsV2` on its
+  prefixes), whether or not it lists anything. Without it, S3 answers a
+  HEAD on a missing key with 403 instead of 404, so "not uploaded yet"
+  looks like "access denied". The store doesn't guess: a 403 on HEAD stops
+  it with an error that names `ListBucket`, so a role missing it fails its
+  first run instead of misbehaving. Listing only shows key names (hashes
+  and file names), which the pkgsinfo in git already hold.
 - **No CI role can change the bucket's configuration** (lifecycle rules,
   policy, CORS). Only the prune can delete, and only under `pkgs/`.
 - **No PR-triggered workflow gets a writing role.** The OIDC trust policy
@@ -174,7 +181,8 @@ Our current setup serves from R2, which has no egress fees. From the R2 document
 | Need | S3 | R2 |
 | --- | --- | --- |
 | Create-only write (`If-None-Match: *`) | PutObject, CompleteMultipartUpload | **same**, evaluated atomically; concurrent writers to one key are serialized and all but one get 412 |
-| Server-checked SHA-256 on a single PUT | `x-amz-checksum-sha256` (full object) | **unclear:** SHA-256 is listed as "composite" only, and PutObject lists `Content-MD5` but no `x-amz-checksum-*` headers. `Content-MD5` works on both. **Test** |
+| Server-checked content on upload | `Content-MD5`; `x-amz-checksum-sha256` on PutObject and UploadPart | `Content-MD5` documented. `x-amz-checksum-sha256` undocumented, but **verified on PutObject**; 501 NotImplemented on UploadPart; only one checksum per request (tested, see "Experiment: real buckets"). **The library sends the SHA-256 on single PUTs, `Content-MD5` on parts** (section 2a) |
+| ETag | MD5 of the object (single PUT, no SSE-KMS); MD5 of the part MD5s + `-<parts>` (multipart) | **same** ([upload objects](https://developers.cloudflare.com/r2/objects/upload-objects/)) |
 | Full-object checksum on multipart | CRC64NVME | **CRC64NVME** (the only full-object type) |
 | Undo window for deletes | object versioning (not used) | no versioning (PutBucketVersioning not implemented). Not needed: wrong deletes are an accepted risk (section 1) |
 | Clean up abandoned multipart uploads | lifecycle `AbortIncompleteMultipartUpload` | **same**; buckets also have a default rule that expires multipart uploads 7 days after they start |
@@ -187,7 +195,8 @@ Our current setup serves from R2, which has no egress fees. From the R2 document
 - **Per-job credentials.** Each job gets a temporary credential limited to
   its own actions and prefixes, with a short TTL. For example, the AutoPkg
   run gets:
-  - `HeadObject`, `GetObject`, `ListObjectsV2`
+  - `HeadObject`, `GetObject`, `ListObjectsV2` (every credential lists,
+    section 1a)
   - `PutObject`, `CreateMultipartUpload`, `UploadPart`,
     `CompleteMultipartUpload`, `AbortMultipartUpload`
   - on `pkgs/` only
@@ -232,9 +241,8 @@ settings come from prefs or `-k`.
   - `pkginfo_repo_path`
   - `munki_info`, which includes `installer_item_location` and
     `installer_item_hash`
-- From prefs:
-  - `MUNKI_S3_BUCKET`
-  - `MUNKI_S3_ENDPOINT_URL`, for R2
+- From the repo's `munki-repo-workflow.toml`: the bucket URL, endpoint
+  (R2) and multipart threshold
 
 **Steps**
 
@@ -253,49 +261,70 @@ settings come from prefs or `-k`.
 Any failure raises `ProcessorError`, so the recipe fails visibly and no PR is
 opened for it.
 
-**Where it lives.**
-[`autopkg/recipes/SharedProcessors/S3Uploader.py`](../autopkg/recipes/SharedProcessors/S3Uploader.py),
+**Where it lives.** A shim in the library,
+[`src/munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py`](../src/munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py),
 next to a stub recipe, called as the shared processor
-`com.zentral.autopkg.SharedProcessors/S3Uploader`. Parent trust info covers
-the community recipes, not this processor: it's our code, reviewed as such.
+`com.zentral.autopkg.SharedProcessors/S3Uploader`. It runs
+`munki-repo-workflow installer put`, the library's CLI in its own venv, which
+does steps 2–5 with boto3. AutoPkg's bundled Python needs nothing extra.
+Parent trust info covers the community recipes, not this processor: it's our
+code, reviewed as such.
 
 **Settings** (from prefs or `-k`):
 
-- `MUNKI_S3_URL`: `s3://bucket/prefix`, or `file:///path` for tests
-- `MUNKI_S3_ENDPOINT_URL`: optional, e.g. for R2
-- `MUNKI_S3_AWS_CLI`: optional path to the aws CLI
-- `MUNKI_S3_MULTIPART_THRESHOLD_MB`: optional, default 256
-
-**Upload tool.** The processor shells out to the aws CLI, which keeps boto3
-out of AutoPkg's bundled Python.
+- `MUNKI_REPO_WORKFLOW_CLI`: the command, default `munki-repo-workflow`
+- `MUNKI_REPO_WORKFLOW_CONFIG`: optional path to `munki-repo-workflow.toml`;
+  by default the CLI looks for it from `MUNKI_REPO` up
 
 ### 2a. Uploading large installers: single PUT vs multipart
 
 Installers range from a few MB to roughly 1–2 GB (Office apps, Acrobat,
-Parallels). The prototype uses both modes, split at 256 MB:
+Parallels). The library (`store.S3Store`, boto3) uses both modes, split at
+`multipart_threshold_mb` (default 256), with 64 MiB parts:
 
-| | Single PUT (`s3api put-object`) | Multipart (`s3 cp --no-overwrite`) |
+| | Single PUT (PutObject) | Multipart |
 | --- | --- | --- |
 | Size limit | 5 GiB | 5 TiB |
-| Speed | one stream | parts in parallel |
-| Retry on failure | whole file | per part, inside one CLI call |
-| Create-only write | `If-None-Match: *`; a 412 is "already there" | `If-None-Match: *` on CompleteMultipartUpload (seen in the CLI debug log) |
-| Integrity | `--checksum-sha256`: S3 checks the full-file SHA-256, the same hash as `installer_item_hash` | per-part checksums plus a full-object CRC64NVME. S3 can't check a full-file SHA-256 on multipart (only a checksum of part checksums), so it is stored as `sha256` metadata |
-| Key already exists | fast 412 | **uploads every part, then aborts and exits 0 with no message** (observed) |
-| Leftovers | none | an interrupted upload leaves billed parts; needs a bucket rule `AbortIncompleteMultipartUpload` after 1–7 days |
+| Retry on failure | whole request (boto3's standard retries) | per part |
+| Create-only write | `If-None-Match: *`; a 412 is "already there" | `If-None-Match: *` on CompleteMultipartUpload; on a 412 the upload is aborted |
+| Integrity in transit | `x-amz-checksum-sha256`: the file's SHA-256, the hash in the key | `Content-MD5` of each part; the whole file hashed again locally, and must match the key's SHA-256 before the upload is completed |
+| Integrity after the upload | HEAD returns the same SHA-256 checksum | ETag = MD5 of the part MD5s + `-<parts>` |
+| Leftovers | none | a failed upload is aborted; a killed process leaves billed parts, so the bucket needs an `AbortIncompleteMultipartUpload` rule (R2 has one by default: 7 days) |
 
-How the processor uses them:
+Why the SHA-256 checksum on a single PUT: the server then checks the
+exact hash that is in the key and in `installer_item_hash`, not a hash we
+computed alongside it. S3 documents it; R2 doesn't, but verifies it on
+PutObject and returns it on HEAD, as tested on both. R2 takes one checksum
+per request, so no `Content-MD5` goes with it. If R2 ever stopped honoring
+the header, the HEAD after the upload would return no checksum and the
+upload would fail, not pass unchecked.
+
+Why `Content-MD5` on multipart: R2 answers 501 NotImplemented to
+`x-amz-checksum-sha256` on UploadPart. And on S3, a SHA-256 on multipart is
+per part only: no server checks a whole file's SHA-256 on multipart. Per
+part, `Content-MD5` catches the same transfer errors, and the local
+re-hash ties the parts to the key's SHA-256. On S3 with SSE-KMS a
+multipart ETag isn't an MD5, so the check fails: use SSE-S3, or raise
+`multipart_threshold_mb` (up to 5120) to upload everything as single PUTs.
+
+boto3's own default checksums (CRC32, since 1.36) are turned off: we send
+only what we compute. The file's SHA-256 is also stored as `sha256`
+metadata. Both servers also add a full-object CRC64NVME to multipart
+objects on their own; it's not used.
+
+How the store uses them:
 
 1. HEAD the key first. If it exists, check its size and `sha256` metadata
-   and stop. This avoids re-sending a 2 GB file only to have it aborted.
+   (or, without metadata, a full-object SHA-256 checksum, or a single-part
+   ETag) and stop.
 2. If it doesn't exist, upload in the mode that fits the size.
-3. HEAD again to confirm the object, its size and its metadata, because
-   `s3 cp` doesn't say whether it stored or skipped.
+3. HEAD again: the size, and the SHA-256 checksum (single PUT) or the ETag
+   (multipart), must match what was computed locally. After a 412 (another
+   writer stored the key first), check it as in 1.
 
-**Resumable uploads across runs: not worth it.** The CLI already retries
-failed parts within a run. Resuming after a crash would mean keeping the
-`UploadId` and the uploaded parts between runs, i.e. our own upload code
-instead of the CLI. A failed upload fails the recipe, and the next run
+**Resumable uploads across runs: not worth it.** boto3 already retries
+failed requests within a run. Resuming after a crash would mean keeping the
+`UploadId` and the uploaded parts between runs. A failed upload fails the recipe, and the next run
 imports and uploads again from the start. On the Mac mini's line, a 2 GB
 upload takes minutes. Reconsider only if uploads fail often in practice.
 
@@ -313,7 +342,7 @@ in the current setup. If it is imported, its new hash gives it a new key.
 3. `autopkg run --post …/S3Uploader` for each override. New installers are
    in the bucket as soon as their recipe finishes.
 4. Commit the recipe's pkgsinfo **and its download-state file**, and open
-   one PR per app (the existing `autopkg_tools.py` flow).
+   one PR per app.
 5. After a merge, the build job publishes the catalogs (section 4).
 
 A rejected PR costs nothing. The next run starts from `main`, imports the
@@ -607,6 +636,11 @@ same results:
 
 Every stored object, downloaded again, hashed to the SHA-256 in its key.
 
+Rerun on 2026-12-19 with the library instead of the prototype (the
+`S3Uploader` shim calling `munki-repo-workflow installer put`, boto3), on
+AutoPkg 2.9.0, against a folder and a local moto server: the same results
+for all six cases.
+
 Gotchas found:
 
 - `aws s3 cp --no-overwrite` on an existing key re-uploads all parts before
@@ -615,6 +649,40 @@ Gotchas found:
   tested against real S3 or R2.
 - With **no** pkginfo left, Munki 7's `makecatalogs -s` keeps the old
   `catalogs/all`. This only matters in an empty test repo.
+
+## Experiment: real buckets
+
+2026-12-19. The library's store (`S3Store`, boto3 1.45, the settings in
+section 2a) against the production R2 bucket and an AWS S3 bucket
+(eu-central-1, SSE-S3, no versioning), both with full-access credentials.
+Everything under a throwaway prefix outside the Munki repo
+(`munki-repo-workflow-test/<run id>/`), deleted at the end; both prefixes
+checked empty afterwards. Parts of 5 MiB, to get a multipart upload from a
+12 MiB file. Harness:
+[experiments/real-bucket](../experiments/real-bucket/run_cases.py).
+
+| Case | R2 | S3 |
+| --- | --- | --- |
+| Single PUT through the store (SHA-256 checksum, `If-None-Match: *`) | stored; HEAD returns the file's SHA-256 | same, type FULL_OBJECT |
+| The same, with a SHA-256 that isn't the file's | 400 BadDigest, nothing stored | same |
+| Same key again | HEAD finds it: already present, no upload | same |
+| PutObject `If-None-Match: *` on an existing key | 412 PreconditionFailed | same |
+| PutObject with a wrong `Content-MD5` | 400 BadDigest | same |
+| PutObject with a wrong `x-amz-checksum-sha256` | 400 BadDigest: **verified, though undocumented** | 400 BadDigest |
+| PutObject with `Content-MD5` **and** `x-amz-checksum-sha256` | 400 InvalidRequest: one non-default checksum per request | accepted |
+| PutObject with boto3's default CRC32 | accepted, bytes intact | same |
+| Multipart through the store, 3 parts, `Content-MD5` on each | stored; ETag = MD5 of the part MD5s + `-3`, as computed; downloaded SHA-256 matches; the server adds a CRC64NVME | same |
+| UploadPart with `x-amz-checksum-sha256` (not used by the store) | **501 NotImplemented** | wrong value: 400 BadDigest |
+| UploadPart with a wrong `Content-MD5` | 400 BadDigest | same |
+| CompleteMultipartUpload `If-None-Match: *` on an existing key | 412; the abort afterwards works; the object is unchanged | same |
+| HEAD on a key never written | HTTP 404 | HTTP 404 |
+| 4 writers race for one key (all skip the HEAD) | 1 stored, 3 got 412 and found the same content | same |
+| Existing key, different content | refused with an error naming the key | same |
+| `munki-repo-workflow installer put` with a config file | stored; pkginfo rewritten; local copy deleted | same |
+
+What this changed in the store: single PUTs now send the SHA-256 checksum
+instead of `Content-MD5`. Sending both fails on R2, and SHA-256 on parts
+fails on R2, so multipart keeps `Content-MD5`.
 
 ### Restoring from our own download state
 
@@ -643,8 +711,9 @@ Conclusions:
 
 ## Experiment: two-pass wrapper
 
-2026-11-17. Prototype: [`autopkg/run_autopkg.py`](../autopkg/run_autopkg.py).
-For each recipe, it:
+2026-11-17, with a prototype wrapper, since ported to the library as
+`munki-repo-workflow autopkg run`
+([`autopkg.py`](../src/munki_repo_workflow/autopkg.py)). For each recipe, it:
 
 1. restores missing downloads from the newest download-state entry
 2. runs the check pass
@@ -676,7 +745,28 @@ In S1, dockutil's full pass re-checked the GitHub release with a 304: each
 changed file is downloaded exactly once. Shottr's version page (about 11 KB)
 is fetched on every pass, as with any cache.
 
+**Rerun on AutoPkg 2.9.0** (the installed release), 2026-12-19, with the
+library's `S3Uploader` shim and CLI: the same result in all eight cases,
+and the same downloads. The only difference in bytes is Shottr's DMG, now
+2 587 276 B (the vendor republished 1.10.0b). On 2.9:
+
+- the cache is restored from the `com.github.autopkg.*` xattrs alone; 2.9
+  doesn't read the `.info.json` sidecar. S4 still gets a 304 and downloads
+  nothing.
+- `-k DOWNLOAD_MISSING_FILE=false` on the check pass is ignored, with no
+  visible effect: in every changed case (S5–S8) the check pass downloads
+  the file once and the full pass gets a 304, as on 3.0.
+
+**Rerun with the library's `autopkg run`** (AutoPkg 2.9.0), 2026-12-19, the
+prototype removed: the same status in all eight cases, the same downloads
+(S1 3 567 699 B, S3/S4 0, S5 980 423, S6–S8 2 587 276 each), a clean
+working tree and an empty local `pkgs/` after each run.
+
 ## AutoPkg 3.0 adoption
+
+**Not planned.** Customer repos stay on AutoPkg 2.9, and the pipeline is
+tested on 2.9.0 (`S3Uploader`, the two-pass wrapper, the cache restore).
+This section is the checklist for a repo that moves to 3.0 later.
 
 [AutoPkg 3.0.0](https://github.com/autopkg/autopkg/releases/tag/v3.0.0)
 (2026-09-29) changes that matter here:
@@ -704,28 +794,18 @@ What to check in each customer repo before switching:
 
 ## Open questions / next steps
 
-1. **S3 or R2** (section 1b; R2 documentation already checked). Still to
-   test on a real bucket:
-   - Does R2 check `--checksum-sha256` on a single PutObject, or ignore it?
-     If it ignores it, send `Content-MD5` on R2. Confirm that real S3
-     rejects a wrong `--checksum-sha256`.
-   - With a temporary credential limited to specific actions, does HEAD on
-     a missing key return 404 or 403?
+1. **S3 or R2** (section 1b). Checksums, ETags, create-only writes and
+   404s are settled on both (see "Experiment: real buckets"). Still to test:
+   - If per-job R2 credentials are built, rerun the harness with one, to confirm that a credential with `ListObjectsV2` on its
+     prefix gets 404 on a missing key, as S3 documents for `ListBucket`.
    - A prototype of the credential broker (Cloudflare Worker that checks
      GitHub OIDC tokens).
 2. **Munki client cache:** two keys with the same basename (a same-version
    rebuild that does get imported). Confirm the client re-downloads when the
    cached file's hash doesn't match `installer_item_hash`.
-3. **Prototypes still to build** (`S3Uploader` and the two-pass wrapper
-   are done, see the experiments):
-   - pushing the wrapper's branches and opening the PRs (as the existing
-     `autopkg_tools.py` does), plus closing a stale PR when the branch for
-     the same app and version is rebuilt
-   - the build inventory check
-   - the prune job
-4. **Upstream PR:** conditional headers from `.info.json` when the file is
+3. **Upstream PR:** conditional headers from `.info.json` when the file is
    absent.
-5. **Mac mini:** where it runs (office, colo), who maintains it, monitoring
+4. **Mac mini:** where it runs (office, colo), who maintains it, monitoring
    (runner offline, disk space).
 
 ## Links
