@@ -1,0 +1,12 @@
+# Proposes the library bumps: when munki-repo-workflow releases, one PR
+# moves every caller's `@<commit> # vX.Y.Z` to the new release's commit
+# and tag. Other actions the repo's own workflows use get their own PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      munki-repo-workflow:
+        patterns: ["zentralopensource/munki-repo-workflow*"]

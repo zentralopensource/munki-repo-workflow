@@ -12,6 +12,7 @@ autopkg/recipes/                   # the repo's own recipes (optional)
 autopkg/download-state/            # com.zentral.autopkg.download/v1, add-only
 munki_repo/pkgsinfo/  icons/  client_resources/
 .github/workflows/                 # callers of the reusable workflows
+.github/dependabot.yml             # proposes the library bumps
 ```
 
 `munki_repo/pkgs/` and `catalogs/` are never in git (`.gitignore`).
@@ -21,7 +22,8 @@ munki_repo/pkgsinfo/  icons/  client_resources/
 1. **Pin the workflows.** In every file of `.github/workflows/`, replace
    `RELEASE_COMMIT_SHA # vX.Y.Z` with the commit of a release and its tag.
    Pinning the workflow also pins the library: each reusable workflow
-   installs the library from its own commit.
+   installs the library from its own commit. `.github/dependabot.yml`
+   then proposes each new release as one PR that moves every caller.
 2. **The bucket.** Fill in `[bucket]` in `munki-repo-workflow.toml`, then,
    with admin credentials:
 
