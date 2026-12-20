@@ -317,6 +317,14 @@ new hash-keyed installers. After that, old and new layouts coexist: new
 installers go to hash keys, old pkginfo keep their old locations, and Munki
 doesn't care.
 
+Migration scripts that download installers back from R2 must turn off the
+AWS CLI's response checksum check (`AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`).
+R2 answers a ranged GET with the whole object's SHA-256, where S3 sends
+none, and recent AWS CLIs compare it with each part `aws s3 cp` downloads.
+So every installer stored with a SHA-256, which `installer put` always sets,
+fails above 8 MiB. Hash the downloads yourself instead. The library's own
+client already runs with that setting.
+
 ## Open questions
 
 1. ~~Public or private?~~ **Public** (`zentralopensource/munki-repo-workflow`), installed

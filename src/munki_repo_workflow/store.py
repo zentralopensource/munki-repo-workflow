@@ -208,6 +208,8 @@ class S3Store:
         import boto3
         from botocore.config import Config
 
+        # response: R2 answers a ranged GET with the whole object's SHA-256 (S3
+        # sends none), which botocore would compare with the range it got
         config = Config(
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
