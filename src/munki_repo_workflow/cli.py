@@ -491,8 +491,22 @@ def register_prune(sub, p):
                                                       "(the first is the default branch)")
     prune.add_argument("--default-branch", default="main", help="default: main")
     prune.add_argument("--no-open-prs", action="store_true", help="only the default branch (no GitHub token)")
-    prune.add_argument("--grace-days", type=int, help="overrides the config")
-    prune.add_argument("--max-deletes", type=int, help="overrides the config")
+    prune.add_argument("--grace-days", type=at_least_1, help="overrides the config")
+    prune.add_argument("--max-deletes", type=at_least_1, help="overrides the config")
+    prune.add_argument("--now", type=utc_datetime, help="ISO date-time to run as (tests, replays, rehearsals)")
+
+
+def at_least_1(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {n}")
+    return n
+
+
+def utc_datetime(value):
+    """An ISO date-time; UTC when it has no offset (bucket times are UTC)."""
+    t = datetime.datetime.fromisoformat(value)
+    return t if t.tzinfo else t.replace(tzinfo=datetime.UTC)
 
 
 def cmd_prune(args):
@@ -513,8 +527,9 @@ def cmd_prune(args):
             refs += shas
     pkgsinfo_path = os.path.join(git.rel(config.munki_repo_path), "pkgsinfo")
     result = prune.prune(git, store_from_config(config.bucket), pkgsinfo_path, refs,
-                         args.grace_days or config.prune.grace_days, args.max_deletes or config.prune.max_deletes,
-                         dry_run=args.dry_run, log=log)
+                         config.prune.grace_days if args.grace_days is None else args.grace_days,
+                         config.prune.max_deletes if args.max_deletes is None else args.max_deletes,
+                         dry_run=args.dry_run, now=args.now, log=log)
     notify.job_summary(prune.report(result, args.dry_run))
     if not args.dry_run and (result.deleted or result.errors):
         send_slack(config, notify.slack_message(

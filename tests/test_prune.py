@@ -97,3 +97,26 @@ def test_cli_prune(setup, capsys):
     assert "refs/remotes/origin/main: 2 pkginfo" in err
     import json
     assert json.loads(out)["candidates"] == ["pkgs/" + key(n, n.encode() * 10) for n in "BC"]
+
+
+def test_cli_prune_now(setup, capsys):
+    """--now runs as a later date: D (1 day old) leaves its grace period."""
+    root, config, store, pr_head = setup
+    later = (NOW + datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")  # no offset: UTC
+    with pytest.raises(SystemExit) as e:
+        main(["prune", "--config", config.path, "--dry-run", "--no-open-prs", "--json",
+              "--grace-days", "1", "--now", later])
+    out, err = capsys.readouterr()
+    assert e.value.code == 0, err
+    import json
+    assert json.loads(out)["candidates"] == ["pkgs/" + key(n, n.encode() * 10) for n in "BCD"]
+
+
+@pytest.mark.parametrize("option", ["--grace-days", "--max-deletes"])
+def test_cli_prune_overrides_are_at_least_1(setup, capsys, option):
+    """0 used to fall back to the config silently."""
+    root, config, store, pr_head = setup
+    with pytest.raises(SystemExit) as e:
+        main(["prune", "--config", config.path, "--dry-run", "--no-open-prs", option, "0"])
+    assert e.value.code == 2
+    assert "must be at least 1, not 0" in capsys.readouterr().err

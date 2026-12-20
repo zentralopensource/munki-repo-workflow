@@ -110,7 +110,7 @@ on the runners, separate from AutoPkg's bundled Python.
 | `catalogs` | what `makecatalogs -s` does, in Python (compared with Munki's own in the tests), inventory check against one bucket listing, publishes `catalogs/`, `icons/`, `client_resources/`, calls Zentral's sync API and waits for its task |
 | `check` | PR checks: pkginfo, catalogs, shards, installer locations in the bucket, download state |
 | `lifecycle` | catalog promotion (`testing` → `production`), shard rollout, pruning of old pkgsinfo, download-state clean-up. **Never deletes installers** (the prune does) |
-| `prune` | referenced set from `main` + open PR heads, grace period, max deletes per run, dry-run report |
+| `prune` | referenced set from `main` + open PR heads (a PR's whole tree: one branched before a lifecycle merge keeps the versions it deleted until it closes), grace period, max deletes per run, dry-run report |
 | `importer` | manual and internal imports: `makepkginfo` + `installer` + PR, the same path as AutoPkg |
 | `bucket` | `bucket init`: abort-unfinished-uploads rule, public access block (S3), versioning report |
 | `notify` | Slack, GitHub job summary |
