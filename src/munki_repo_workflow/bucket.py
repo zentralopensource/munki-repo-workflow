@@ -10,7 +10,10 @@
   create-only writes)
 
 Run by an admin with credentials that may change the bucket's
-configuration; no CI role can. --dry-run reports only.
+configuration; no CI role can. --dry-run reports only, but still reads the
+configuration. On R2 that takes an Admin token (account-wide: R2 scopes
+only object permissions to buckets), and R2 buckets already abort
+unfinished multipart uploads after 7 days by default.
 """
 
 from dataclasses import dataclass, field
@@ -31,6 +34,19 @@ def _code(e):
     return e.response.get("Error", {}).get("Code", "")
 
 
+def _is_r2(store):
+    return "r2.cloudflarestorage.com" in (store.client.meta.endpoint_url or "")
+
+
+def _settings_denied(store, what):
+    message = f"reading {what}: AccessDenied: these credentials can't read the bucket's configuration"
+    if _is_r2(store):
+        message += (" (R2: that takes an Admin Read token, an Object one isn't enough. R2 buckets abort "
+                    "unfinished multipart uploads after 7 days by default: see the bucket's Settings, "
+                    "Object lifecycle rules)")
+    return RuntimeError(message)
+
+
 def init(store, abort_days=7, dry_run=False):
     from botocore.exceptions import ClientError
 
@@ -47,6 +63,8 @@ def init(store, abort_days=7, dry_run=False):
     try:
         rules = s3.get_bucket_lifecycle_configuration(Bucket=bucket).get("Rules", [])
     except ClientError as e:
+        if _code(e) == "AccessDenied":
+            raise _settings_denied(store, "the lifecycle rules") from None
         if _code(e) != "NoSuchLifecycleConfiguration":
             raise RuntimeError(f"reading the lifecycle rules: {_code(e) or e}") from None
         rules = []

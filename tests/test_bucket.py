@@ -1,5 +1,6 @@
 from unittest import mock
 
+import pytest
 from botocore.exceptions import ClientError
 from conftest import BUCKET
 
@@ -42,3 +43,23 @@ def test_init_on_r2_like_server(s3):
         result = bucket.init(store)
     assert any("no PublicAccessBlock API here" in line for line in result.lines)
     assert "versioning: not reported by this server" in result.lines
+
+
+@pytest.mark.parametrize("endpoint, r2", [(None, False), ("https://s3.example.com", False),
+                                          ("https://0123abcd.r2.cloudflarestorage.com", True)])
+def test_is_r2(endpoint, r2):
+    assert bucket._is_r2(S3Store(BUCKET, "", endpoint_url=endpoint, region="auto")) == r2
+
+
+@pytest.mark.parametrize("r2", [False, True])
+def test_init_without_settings_access(s3, r2):
+    """An object-only token (R2's Object Read & Write) can't read the bucket's settings."""
+    def denied(**kw):
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "x"}}, "op")
+    store = S3Store(BUCKET, "", client=s3)
+    with mock.patch.object(s3, "get_bucket_lifecycle_configuration", side_effect=denied), \
+            mock.patch.object(bucket, "_is_r2", return_value=r2), \
+            pytest.raises(RuntimeError, match="can't read the bucket's configuration") as e:
+        bucket.init(store, dry_run=True)
+    assert ("Admin Read token" in str(e.value)) == r2
+    assert ("after 7 days by default" in str(e.value)) == r2

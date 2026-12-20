@@ -288,6 +288,9 @@ All the callers are in [examples/customer-repo](../examples/customer-repo/).
     aborts them after 7 days by default)
   - no public access (S3's public access block; R2 has no such API, its
     buckets are private unless a public domain is turned on)
+  - on R2, even reading these settings takes an Admin token, and R2 can't
+    limit Admin tokens to one bucket (only Object tokens). `bucket init`
+    says so when an Object token is refused
   - CloudFront (S3) or Zentral signing key setup: not done, per Zentral setup
 - **Credential broker** (only if R2 and OIDC-like credentials are wanted):
   a Cloudflare Worker, deployed once, serving every customer bucket.
