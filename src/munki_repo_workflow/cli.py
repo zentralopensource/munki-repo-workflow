@@ -268,6 +268,9 @@ def cmd_trust_info_update(args):
         _ok, verify_output = autopkg.verify_trust_info(ap, name)
         autopkg.update_trust_info(ap, name)
         paths = sorted(git.changes(overrides_rel))
+        if paths and all(autopkg.same_recipe_data(git, p) for p in paths):
+            git.discard(paths)  # only reformatted, e.g. keys sorted
+            paths = []
         if not paths:
             log(f"{name}: trust info already current")
             continue

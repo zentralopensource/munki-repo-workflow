@@ -368,6 +368,15 @@ def test_trust_info(env, capsys):
     assert cli("verify")[0] == 0
     code, err = cli("update", "Tool.munki", "--no-pr")
     assert code == 0 and "Tool.munki: trust info already current" in err, err
+    # keys out of order: autopkg rewrites the file sorted, the trust info is the same
+    override = env.root / "autopkg/RecipeOverrides/Tool.munki.recipe"
+    data = plistlib.loads(override.read_bytes())
+    data = {k: (dict(reversed(v.items())) if isinstance(v, dict) else v) for k, v in reversed(data.items())}
+    override.write_bytes(plistlib.dumps(data, sort_keys=False))
+    env.commit("override keys out of order")
+    code, err = cli("update", "Tool.munki", "--no-pr")
+    assert code == 0 and "Tool.munki: trust info already current" in err, err
+    assert env.status() == ""
     # the parent recipe changes upstream
     parent = env.root / "autopkg/recipes/Tool.download.recipe"
     parent.write_text(parent.read_text().replace("Downloads Tool,", "Downloads Tool (changed),"))

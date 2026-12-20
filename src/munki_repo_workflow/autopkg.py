@@ -538,6 +538,24 @@ def update_trust_info(autopkg, name):
     return output.strip()
 
 
+def same_recipe_data(git, rel):
+    """True when the recipe file at rel parses to the same data as at HEAD.
+    `autopkg update-trust-info` rewrites a plist override with its keys
+    sorted even when its trust info is current: that's no change."""
+    if not git.is_tracked(rel):
+        return False
+    try:
+        before = git.run("show", f"HEAD:{rel}").encode()
+        with open(os.path.join(git.root, rel), "rb") as f:
+            after = f.read()
+        if rel.endswith(".yaml"):
+            import yaml
+            return yaml.safe_load(before) == yaml.safe_load(after)
+        return plistlib.loads(before) == plistlib.loads(after)
+    except Exception:  # unreadable: let a human look at the diff
+        return False
+
+
 def trust_info_body(name, verify_output, max_chars=60000):
     if len(verify_output) > max_chars:
         verify_output = verify_output[:max_chars] + "\n… (truncated)"
