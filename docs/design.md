@@ -373,6 +373,16 @@ secret that AutoPkg's output can hold. Outside GitHub Actions, `--log-dir`
 keeps each pass's output and report (`<recipe>/check.log`, `check.plist`,
 `full.log`, `full.plist`), unmasked.
 
+**A cancelled job stops AutoPkg.** Each AutoPkg run is its own process
+group, so that a timeout kills it with everything it started (curl,
+makepkginfo, the uploader). A signal sent to the CLI's group therefore
+doesn't reach them. On SIGINT or SIGTERM, the CLI stops every AutoPkg run
+(SIGTERM, then SIGKILL after 3 s) and exits with 128 plus the signal
+number. The interrupted recipes keep their pending marker, so the next run
+starts them over. The workflow `exec`s the CLI: a cancelled job signals the
+step's shell, which doesn't pass the signal on to its child. Without the
+handler, a SIGTERM to the CLI left the uploader running (tested).
+
 Installers from unmerged PRs are in the bucket, but no catalog references
 them, so Zentral never serves them to clients.
 

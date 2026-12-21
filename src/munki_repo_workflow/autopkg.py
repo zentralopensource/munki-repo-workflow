@@ -45,6 +45,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -188,6 +190,35 @@ class RunReport:
     output: str = ""
 
 
+def _killpg(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_on_signals(ap):
+    """On SIGINT or SIGTERM (a cancelled job, or one past its timeout), stop
+    every AutoPkg run and exit with 128 + the signal number. The pending
+    markers make the next run start the interrupted recipes over."""
+    def say(message):
+        # not print: the signal can interrupt a print of the main thread, and
+        # the buffered writer then refuses the handler's with a RuntimeError
+        try:
+            os.write(2, f"{message}\n".encode())
+        except OSError:
+            pass
+
+    def handler(signum, frame):
+        say(f"signal {signal.Signals(signum).name}: stopping AutoPkg")
+        n = ap.stop()
+        say(f"stopped {n} AutoPkg run(s)")
+        os._exit(128 + signum)  # not sys.exit: the worker threads would carry on with the queue
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, handler)
+
+
 def output_tail(text, lines=15):
     kept = [line for line in (text or "").splitlines() if line.strip()]
     return kept[-lines:]
@@ -218,6 +249,9 @@ class AutoPkg:
         with open(prefs_path, "rb") as f:
             self.prefs = plistlib.load(f)
         self.cache_dir = os.path.expanduser(self.prefs.get("CACHE_DIR") or DEFAULT_CACHE_DIR)
+        self._lock = threading.RLock()  # the signal handler can interrupt the main thread holding it
+        self._running = {}  # pid: Popen, each in its own process group
+        self.stopped = False
 
     def command(self, *args):
         p = subprocess.run([*self.cmd, *args, "--prefs", self.prefs_path], capture_output=True, text=True)
@@ -234,18 +268,27 @@ class AutoPkg:
         cmd = [*self.cmd, "run", "-v", name, "--prefs", self.prefs_path, "--report-plist", report, *extra]
         for kv in self.keys:
             cmd += ["-k", kv]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             start_new_session=True)  # its own process group, killed as a whole
+        if threading.current_thread() is threading.main_thread():
+            # The signal handler runs in the main thread: started from it, a run
+            # could be stopped between its Popen and its registration, and outlive us.
+            with ThreadPoolExecutor(1) as starter:
+                p = starter.submit(self._start, cmd).result()
+        else:
+            p = self._start(cmd)
         timed_out = False
         try:
             stdout, stderr = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _killpg(p.pid, signal.SIGKILL)
             stdout, stderr = p.communicate()
+        finally:
+            with self._lock:
+                self._running.pop(p.pid, None)
+        if self.stopped:
+            # killed by stop(): not a failure to handle. The recipe's marker stays,
+            # so the next run forgets its downloads and starts it over.
+            raise AutoPkgError("stopped")
         if save_as:
             self._save(save_as, cmd, p.returncode, (stdout or "") + (stderr or ""), report)
         rep = {}
@@ -272,12 +315,40 @@ class AutoPkg:
         return RunReport(p.returncode, failures, [r["download_path"] for r in rows("url_downloader_summary_result")],
                          rows("munki_importer_summary_result"), rows("s3_uploader_summary_result"), output)
 
+    def _start(self, cmd):
+        with self._lock:
+            if self.stopped:
+                raise AutoPkgError("stopped")
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True)  # its own process group, killed as a whole
+            self._running[p.pid] = p
+            return p
+
     def _save(self, save_as, cmd, rc, output, report):
         os.makedirs(os.path.dirname(save_as), exist_ok=True)
         with open(save_as + ".log", "w") as f:
             f.write(f"$ {shlex.join(cmd)}\n{output}\nexit status {rc}\n")
         if os.path.exists(report):
             shutil.copyfile(report, save_as + ".plist")
+
+    def stop(self, grace=3):
+        """Stop every AutoPkg run, now and to come: each process group gets a
+        SIGTERM, then a SIGKILL after `grace` seconds. AutoPkg's children run
+        in their own groups (for the timeout), so a signal sent to ours never
+        reaches them: without this, a cancelled job would leave them running."""
+        with self._lock:
+            self.stopped = True
+            running = list(self._running.values())
+        for p in running:
+            _killpg(p.pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        for p in running:
+            try:
+                p.wait(max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            _killpg(p.pid, signal.SIGKILL)
+        return len(running)
 
     # the cache, by recipe identifier
     def downloads_dir(self, recipe_id):

@@ -226,8 +226,10 @@ def cmd_autopkg_run(args):
     from . import autopkg, notify
     from .git import Git
     config = load_config(args)
-    runner = autopkg.Runner(config, open_autopkg(args), Git(config.root), github(args), log=log,
-                            log_dir=args.log_dir, log_groups=os.environ.get("GITHUB_ACTIONS") == "true")
+    ap = open_autopkg(args)
+    autopkg.stop_on_signals(ap)
+    runner = autopkg.Runner(config, ap, Git(config.root), github(args), log=log, log_dir=args.log_dir,
+                            log_groups=os.environ.get("GITHUB_ACTIONS") == "true")
     results = runner.run(args.recipes or None)
     message, markdown = autopkg.summarize(results)
     notify.job_summary(markdown)
@@ -245,8 +247,9 @@ def cmd_autopkg_seed_state(args):
     from .github import propose
     config = load_config(args)
     git = Git(config.root)
-    results, saved = autopkg.seed_state(config, open_autopkg(args), git, args.recipes or None, force=args.force,
-                                        log=log)
+    ap = open_autopkg(args)
+    autopkg.stop_on_signals(ap)
+    results, saved = autopkg.seed_state(config, ap, git, args.recipes or None, force=args.force, log=log)
     md = "### Seed download state\n\n" + notify.md_table(
         ["Recipe", "Status", "Detail"], [(r.recipe, r.status, r.error or r.version) for r in results])
     notify.job_summary(md)

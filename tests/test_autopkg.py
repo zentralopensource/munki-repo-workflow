@@ -13,7 +13,9 @@ import json
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
+import sys
 import time
 
 import macos
@@ -407,6 +409,61 @@ def test_a_failed_pass_shows_autopkg_output(env, tmp_path):
     tail = [line for line in env.logs if line.startswith("    | ")]
     assert tail and any("500" in line for line in tail), env.logs
     assert "exit status" in (tmp_path / "logs/Tool.munki/check.log").read_text()
+
+
+def test_sigterm_stops_autopkg(env, tmp_path):
+    hang, pidfile = tmp_path / "hang-cli.sh", tmp_path / "uploader.pid"  # the uploader never returns
+    hang.write_text(f"#!/bin/sh\nsleep 600 &\necho $! > {pidfile}\nwait\n")
+    hang.chmod(0o755)
+    cli = subprocess.Popen([sys.executable, "-m", "munki_repo_workflow", "autopkg", "run", "--config",
+                            env.config.path, "--prefs", env.prefs, "--autopkg", macos.AUTOPKG, "--no-pr",
+                            "--no-notify", "-k", f"MUNKI_REPO_WORKFLOW_CLI={hang}"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 60
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            assert time.time() < deadline and cli.poll() is None, "the uploader never started"
+            time.sleep(0.5)
+        sleeper = int(pidfile.read_text())
+        cli.send_signal(signal.SIGTERM)  # what GitHub sends a cancelled job
+        _, err = cli.communicate(timeout=30)
+    finally:
+        if cli.poll() is None:
+            cli.kill()
+    assert cli.returncode == 128 + signal.SIGTERM, err
+    assert "signal SIGTERM: stopping AutoPkg" in err and "stopped 1 AutoPkg run(s)" in err, err
+    time.sleep(1)
+    with pytest.raises(ProcessLookupError):  # the uploader's child is gone with its process group
+        os.kill(sleeper, 0)
+    # the marker is left: the next run starts Tool over
+    assert (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).exists()
+
+
+def test_sigterm_stops_seed_state(env, tmp_path):
+    # seed-state runs AutoPkg from the main thread, where the signal handler runs
+    hang, pidfile = tmp_path / "hang-autopkg.sh", tmp_path / "autopkg.pid"
+    hang.write_text(f"#!/bin/sh\nsleep 600 &\necho $! > {pidfile}\nwait\n")
+    hang.chmod(0o755)
+    cli = subprocess.Popen([sys.executable, "-m", "munki_repo_workflow", "autopkg", "seed-state", "--config",
+                            env.config.path, "--prefs", env.prefs, "--autopkg", str(hang), "--no-pr"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 60
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            assert time.time() < deadline and cli.poll() is None, "AutoPkg never started"
+            time.sleep(0.2)
+        sleeper = int(pidfile.read_text())
+        cli.send_signal(signal.SIGTERM)
+        _, err = cli.communicate(timeout=30)
+    finally:
+        if cli.poll() is None:
+            cli.kill()
+    assert cli.returncode == 128 + signal.SIGTERM, err
+    assert "stopped 1 AutoPkg run(s)" in err, err
+    time.sleep(1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(sleeper, 0)
+    assert (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).exists()
 
 
 def test_two_imports_of_one_pkginfo_both_fail(env):

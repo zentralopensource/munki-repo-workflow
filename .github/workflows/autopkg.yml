@@ -116,12 +116,13 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           RECIPES: ${{ inputs.recipes }}
-        # RECIPES is split on spaces on purpose; the CLI accepts only override names
-        run: munki-repo-workflow autopkg run $RECIPES --report "$RUNNER_TEMP/autopkg-run.json"
+        # RECIPES is split on spaces on purpose; the CLI accepts only override names.
+        # exec: a cancelled job signals the step's shell, which doesn't pass it on.
+        run: exec munki-repo-workflow autopkg run $RECIPES --report "$RUNNER_TEMP/autopkg-run.json"
       - name: Seed the download state
         if: ${{ inputs.seed_state }}
         working-directory: repo
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
           RECIPES: ${{ inputs.recipes }}
-        run: munki-repo-workflow autopkg seed-state $RECIPES
+        run: exec munki-repo-workflow autopkg seed-state $RECIPES
