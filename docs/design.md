@@ -559,6 +559,15 @@ Guard rails:
 The same two-pass wrapper runs everywhere. On the Mac mini, steps 1–2 are a
 no-op.
 
+**Prior art.** [cloud-autopkg-runner](https://github.com/MScottBlake/cloud-autopkg-runner),
+by Scott Blake, solved this before us: a `--check` pass, then a full run only
+for recipes with a new download, and each earlier download recreated as a
+sparse file with AutoPkg's ETag and Last-Modified xattrs, so that AutoPkg gets
+a 304 instead of the installer. It keeps that metadata in a pluggable cache
+(JSON, SQLite, S3, GCS, Azure Blob) and runs recipes concurrently. Our
+difference is where the state lives: in git, added through the app's PR, so it
+never gets ahead of what is merged.
+
 ### 6. Jobs
 
 | Job | Runner | What it does |
