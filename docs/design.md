@@ -363,6 +363,16 @@ whatever is left in the working tree belongs to a failed recipe, or to a
 run killed before its report named anything. If one slips through anyway,
 the build's inventory check catches it (experiment case 6).
 
+**AutoPkg's own output is kept, in the job log.** The job log shows one
+status line per recipe, plus the last lines of AutoPkg's output when a pass
+fails. In GitHub Actions, the full output of each pass follows, in a
+collapsed group, with workflow commands stopped inside it: the output holds
+text from the vendors' servers. It is not uploaded as an artifact: the
+runner masks the secrets in the job log only, and a filter can't know every
+secret that AutoPkg's output can hold. Outside GitHub Actions, `--log-dir`
+keeps each pass's output and report (`<recipe>/check.log`, `check.plist`,
+`full.log`, `full.plist`), unmasked.
+
 Installers from unmerged PRs are in the bucket, but no catalog references
 them, so Zentral never serves them to clients.
 

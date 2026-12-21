@@ -189,6 +189,8 @@ def register_autopkg(sub, p):
                   p.config, p.autopkg, p.pr, p.notify, p.json)
     run.add_argument("recipes", nargs="*", help="override names, e.g. Firefox.munki (default: every override)")
     run.add_argument("--report", help="write the results as JSON here")
+    run.add_argument("--log-dir", help="keep AutoPkg's output and report of each pass here, unmasked: "
+                                       "<recipe>/check.log, check.plist, full.log, full.plist")
 
     seed = command(cmds, "seed-state", cmd_autopkg_seed_state,
                    "one-off: record the download state of recipes whose download is already imported",
@@ -224,7 +226,8 @@ def cmd_autopkg_run(args):
     from . import autopkg, notify
     from .git import Git
     config = load_config(args)
-    runner = autopkg.Runner(config, open_autopkg(args), Git(config.root), github(args), log=log)
+    runner = autopkg.Runner(config, open_autopkg(args), Git(config.root), github(args), log=log,
+                            log_dir=args.log_dir, log_groups=os.environ.get("GITHUB_ACTIONS") == "true")
     results = runner.run(args.recipes or None)
     message, markdown = autopkg.summarize(results)
     notify.job_summary(markdown)

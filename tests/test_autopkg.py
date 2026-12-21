@@ -81,12 +81,14 @@ class Env:
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", message)
 
-    def runner(self, gh=True, keys=(), jobs=4, timeout=None):
+    def runner(self, gh=True, keys=(), jobs=4, timeout=None, log_dir=None, log_groups=False):
         return autopkg.Runner(self.config, self.autopkg(*keys), Git(self.root), self.gh if gh else None,
-                              log=self.logs.append, jobs=jobs, timeout=timeout)
+                              log=self.logs.append, jobs=jobs, timeout=timeout, log_dir=log_dir,
+                              log_groups=log_groups)
 
-    def run(self, *names, keys=(), jobs=4, timeout=None):
-        return self.runner(keys=keys, jobs=jobs, timeout=timeout).run(list(names) or None)
+    def run(self, *names, keys=(), jobs=4, timeout=None, log_dir=None, log_groups=False):
+        return self.runner(keys=keys, jobs=jobs, timeout=timeout, log_dir=log_dir,
+                           log_groups=log_groups).run(list(names) or None)
 
     def downloads(self, recipe_id):
         return self.cache / recipe_id / "downloads"
@@ -366,6 +368,45 @@ def test_timeout_kills_the_run_and_its_files_are_discarded(env, tmp_path):
     assert env.status() == "" and env.local_installers() == [] and env.gh.pulls == {}
     assert not env.downloads("local.munki.Tool").exists()
     assert not (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).exists()
+
+
+def test_log_dir_keeps_each_pass(env, tmp_path):
+    logs = tmp_path / "logs"
+    [r] = env.run(log_dir=logs)
+    assert r.status == "imported", r
+    assert sorted(p.name for p in (logs / "Tool.munki").iterdir()) == ["check.log", "check.plist", "full.log",
+                                                                      "full.plist"]
+    check, full = (logs / "Tool.munki" / "check.log").read_text(), (logs / "Tool.munki" / "full.log").read_text()
+    assert check.startswith("$ ") and "--check" in check.splitlines()[0] and check.endswith("exit status 0\n")
+    assert "Copied pkginfo to" in full and "S3Uploader" in full
+    report = read_plist(logs / "Tool.munki" / "full.plist")
+    assert report["summary_results"]["munki_importer_summary_result"]["data_rows"][0]["name"] == "Tool"
+    assert not [line for line in env.logs if line.startswith("::")], env.logs  # no groups outside GitHub Actions
+
+
+def test_log_groups_hold_each_pass(env):
+    [r] = env.run(log_groups=True)
+    assert r.status == "imported", r
+    starts = [i for i, line in enumerate(env.logs) if line.startswith("::group::")]
+    assert [env.logs[i] for i in starts] == ["::group::Tool.munki: check pass", "::group::Tool.munki: full pass"]
+    tokens = []
+    for i in starts:
+        stop, output, resume, end = env.logs[i + 1:i + 5]
+        token = stop.removeprefix("::stop-commands::")
+        assert len(token) == 32 and resume == f"::{token}::" and end == "::endgroup::", env.logs[i:i + 5]
+        assert output.endswith("\nexit status 0"), output
+        tokens.append(token)
+    assert tokens[0] != tokens[1]  # a token the output can't guess, for each group
+    assert "Copied pkginfo to" in env.logs[starts[1] + 2]
+
+
+def test_a_failed_pass_shows_autopkg_output(env, tmp_path):
+    env.vendor.fail("Tool.pkg", 500)
+    [r] = env.run(log_dir=tmp_path / "logs")
+    assert r.status == "check failed", r
+    tail = [line for line in env.logs if line.startswith("    | ")]
+    assert tail and any("500" in line for line in tail), env.logs
+    assert "exit status" in (tmp_path / "logs/Tool.munki/check.log").read_text()
 
 
 def test_two_imports_of_one_pkginfo_both_fail(env):

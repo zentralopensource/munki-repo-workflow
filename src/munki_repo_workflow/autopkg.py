@@ -38,6 +38,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -187,6 +188,11 @@ class RunReport:
     output: str = ""
 
 
+def output_tail(text, lines=15):
+    kept = [line for line in (text or "").splitlines() if line.strip()]
+    return kept[-lines:]
+
+
 def last_line(text):
     lines = [line for line in (text or "").strip().splitlines() if line.strip()]
     return lines[-1].strip() if lines else ""
@@ -217,9 +223,11 @@ class AutoPkg:
         p = subprocess.run([*self.cmd, *args, "--prefs", self.prefs_path], capture_output=True, text=True)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
 
-    def run(self, name, *extra, timeout=None):
+    def run(self, name, *extra, timeout=None, save_as=None):
         """One `autopkg run`. After `timeout` seconds, AutoPkg and everything it
-        started (curl, makepkginfo, the uploader) are killed: a failure."""
+        started (curl, makepkginfo, the uploader) are killed: a failure.
+        With `save_as`, its output goes to <save_as>.log and its report to
+        <save_as>.plist."""
         fd, report = tempfile.mkstemp(suffix=".plist", prefix="autopkg-report-")
         os.close(fd)
         os.unlink(report)
@@ -238,6 +246,8 @@ class AutoPkg:
             except ProcessLookupError:
                 pass
             stdout, stderr = p.communicate()
+        if save_as:
+            self._save(save_as, cmd, p.returncode, (stdout or "") + (stderr or ""), report)
         rep = {}
         if os.path.exists(report):
             try:
@@ -261,6 +271,13 @@ class AutoPkg:
 
         return RunReport(p.returncode, failures, [r["download_path"] for r in rows("url_downloader_summary_result")],
                          rows("munki_importer_summary_result"), rows("s3_uploader_summary_result"), output)
+
+    def _save(self, save_as, cmd, rc, output, report):
+        os.makedirs(os.path.dirname(save_as), exist_ok=True)
+        with open(save_as + ".log", "w") as f:
+            f.write(f"$ {shlex.join(cmd)}\n{output}\nexit status {rc}\n")
+        if os.path.exists(report):
+            shutil.copyfile(report, save_as + ".plist")
 
     # the cache, by recipe identifier
     def downloads_dir(self, recipe_id):
@@ -325,7 +342,8 @@ class _Work:
 
 
 class Runner:
-    def __init__(self, config, autopkg, git, gh=None, base=None, log=print, jobs=None, timeout=None):
+    def __init__(self, config, autopkg, git, gh=None, base=None, log=print, jobs=None, timeout=None,
+                 log_dir=None, log_groups=False):
         self.config = config
         self.layout = Layout(config.root)
         self.autopkg = autopkg
@@ -335,6 +353,8 @@ class Runner:
         self.base = base or git.current_branch()
         self.jobs = jobs or config.autopkg.jobs
         self.timeout = timeout or config.autopkg.timeout_minutes * 60  # seconds
+        self.log_dir = log_dir  # each pass's output and report, per recipe
+        self.log_groups = log_groups  # each pass's output, in collapsed groups of the GitHub job log
         self.munki_rel = git.rel(config.munki_repo_path)
         self.tracked = [os.path.join(self.munki_rel, "pkgsinfo"), os.path.join(self.munki_rel, "icons"),
                         git.rel(self.layout.state_dir)]
@@ -370,6 +390,12 @@ class Runner:
             for future in as_completed(done):
                 w = done[future]
                 self.log(f"  {w.name}: {w.r.status or 'imported'}" + (f": {w.r.error}" if w.r.error else ""))
+                failed = w.full if w.full and w.full.failures else w.check if w.check and w.check.failures else None
+                if failed:  # AutoPkg's own words, under the recipe's name: the runs overlap
+                    for line in output_tail(failed.output):
+                        self.log(f"    | {line}")
+                if self.log_groups:
+                    self._log_groups(w)
         self._check_claims(works)
         for w in works:
             r = w.r
@@ -405,7 +431,8 @@ class Runner:
 
         # DOWNLOAD_MISSING_FILE is an AutoPkg 3.0 setting; 2.9 ignores it, with
         # the same results (docs/design.md, "Experiment: two-pass wrapper").
-        check = w.check = ap.run(name, "--check", "-k", "DOWNLOAD_MISSING_FILE=false", timeout=self.timeout)
+        check = w.check = ap.run(name, "--check", "-k", "DOWNLOAD_MISSING_FILE=false", timeout=self.timeout,
+                                 save_as=self._save_as(name, "check"))
         if check.failures:
             r.status, r.error = "check failed", check.failures[0]
             return
@@ -423,7 +450,7 @@ class Runner:
                 r.notes.append(f"placeholder {os.path.basename(path)} removed before the full pass")
 
         ap.set_marker(recipe_id)
-        full = w.full = ap.run(name, "--post", POST, timeout=self.timeout)
+        full = w.full = ap.run(name, "--post", POST, timeout=self.timeout, save_as=self._save_as(name, "full"))
         w.claims = self._claims(full)
         if full.failures:
             ap.forget_downloads(recipe_id)
@@ -441,6 +468,22 @@ class Runner:
             # pkginfo that may point at a local file.
             self._fail(w, f"imported, but {POST} reported nothing")
         # else: imported, its PR comes next (status still empty)
+
+    def _log_groups(self, w):
+        """Each pass's output, in a collapsed group of the job log, where the
+        runner masks the secrets (an artifact isn't masked). Workflow commands
+        are stopped inside: the output holds text from the vendors' servers."""
+        for kind, rep in (("check", w.check), ("full", w.full)):
+            if rep:
+                token = secrets.token_hex(16)
+                self.log(f"::group::{w.name}: {kind} pass")
+                self.log(f"::stop-commands::{token}")
+                self.log(f"{rep.output.rstrip()}\nexit status {rep.rc}")
+                self.log(f"::{token}::")
+                self.log("::endgroup::")
+
+    def _save_as(self, name, kind):
+        return os.path.join(self.log_dir, name, kind) if self.log_dir else None
 
     def _fail(self, w, error):
         """A recipe failed after its full pass: forget its downloads, so the next
