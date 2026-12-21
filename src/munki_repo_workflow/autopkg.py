@@ -7,17 +7,24 @@ The customer repo's layout, relative to munki-repo-workflow.toml:
     autopkg/repos.txt          recipe repos, one per line (# comments)
     autopkg/download-state/    com.zentral.autopkg.download/v1 entries
 
-`run`, for each recipe (docs/design.md, sections 3 and 5):
+`run`, for each recipe (docs/design.md, sections 3 and 5), up to
+`[autopkg] jobs` recipes at the same time in the one working tree:
 
 1. Restore missing downloads from the download state (sparse placeholders).
 2. Check pass: `autopkg run --check`. Unchanged downloads stop here.
 3. Full pass, only for changed recipes, with `--post S3Uploader`.
    Placeholders are removed first: the full pass must never read zeros.
-4. On import: save the download state, commit the pkginfo, icon and state
-   changes on a branch autopkg/<Name>-<version> made from main, push it,
-   open (or update) its PR, and close the PR of an older version of the
-   same recipe.
-   On failure: discard the recipe's changes and forget its downloads.
+   The files a run wrote are the ones its --report-plist names
+   (experiments/parallel-runs), not a diff of the working tree, which
+   other recipes change at the same time.
+   On failure: forget its downloads.
+
+Then, one recipe at a time, in order: on import, save the download state,
+commit the pkginfo, icon and state on a branch autopkg/<Name>-<version>
+made from main, push it, open (or update) its PR, and close the PR of an
+older version of the same recipe. Last, discard whatever is left in the
+working tree: the files of failed recipes, and of any run that died before
+its report.
 
 Invariant: the AutoPkg cache never remembers a download whose full pass
 didn't finish, or the next check pass would call it "unchanged" and the
@@ -33,9 +40,11 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from . import autopkg_recipes_dir, notify
@@ -208,14 +217,27 @@ class AutoPkg:
         p = subprocess.run([*self.cmd, *args, "--prefs", self.prefs_path], capture_output=True, text=True)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
 
-    def run(self, name, *extra):
+    def run(self, name, *extra, timeout=None):
+        """One `autopkg run`. After `timeout` seconds, AutoPkg and everything it
+        started (curl, makepkginfo, the uploader) are killed: a failure."""
         fd, report = tempfile.mkstemp(suffix=".plist", prefix="autopkg-report-")
         os.close(fd)
         os.unlink(report)
         cmd = [*self.cmd, "run", "-v", name, "--prefs", self.prefs_path, "--report-plist", report, *extra]
         for kv in self.keys:
             cmd += ["-k", kv]
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)  # its own process group, killed as a whole
+        timed_out = False
+        try:
+            stdout, stderr = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = p.communicate()
         rep = {}
         if os.path.exists(report):
             try:
@@ -225,7 +247,11 @@ class AutoPkg:
                 rep = {}
             os.unlink(report)
         failures = [failure_summary(f.get("message", "")) or "failed" for f in rep.get("failures") or []]
-        output = (p.stdout or "") + (p.stderr or "")
+        output = (stdout or "") + (stderr or "")
+        if timed_out:
+            # AutoPkg writes its report at the end only: a killed run's names nothing
+            limit = f"{timeout // 60:g} min" if timeout % 60 == 0 else f"{timeout:g} s"
+            return RunReport(p.returncode, [f"timed out after {limit}"], [], [], [], output)
         if p.returncode != 0 and not failures:
             failures = [last_line(output) or f"exit status {p.returncode}"]
         summary = rep.get("summary_results") or {}
@@ -287,8 +313,19 @@ class RecipeResult:
         return {k: v for k, v in self.__dict__.items() if v not in ("", [], None)}
 
 
+@dataclass
+class _Work:
+    """A recipe between its passes, run in parallel, and its PR, opened in turn."""
+    name: str
+    r: RecipeResult
+    recipe_id: str = ""
+    check: RunReport | None = None
+    full: RunReport | None = None
+    claims: set = field(default_factory=set)  # what the full pass's report names, relative to the repo root
+
+
 class Runner:
-    def __init__(self, config, autopkg, git, gh=None, base=None, log=print):
+    def __init__(self, config, autopkg, git, gh=None, base=None, log=print, jobs=None, timeout=None):
         self.config = config
         self.layout = Layout(config.root)
         self.autopkg = autopkg
@@ -296,8 +333,10 @@ class Runner:
         self.gh = gh
         self.log = log
         self.base = base or git.current_branch()
-        munki_rel = git.rel(config.munki_repo_path)
-        self.tracked = [os.path.join(munki_rel, "pkgsinfo"), os.path.join(munki_rel, "icons"),
+        self.jobs = jobs or config.autopkg.jobs
+        self.timeout = timeout or config.autopkg.timeout_minutes * 60  # seconds
+        self.munki_rel = git.rel(config.munki_repo_path)
+        self.tracked = [os.path.join(self.munki_rel, "pkgsinfo"), os.path.join(self.munki_rel, "icons"),
                         git.rel(self.layout.state_dir)]
         self.overrides = overrides(self.layout)
 
@@ -318,26 +357,46 @@ class Runner:
             raise AutoPkgError(f"no override named {', '.join(unknown)} in {self.layout.overrides_dir}")
         if self.changes():
             raise AutoPkgError(f"uncommitted changes under {', '.join(self.tracked)}; refusing to run")
-        # MunkiImporter matches against catalogs/all
+        # MunkiImporter matches against catalogs/all, built once: the same for every recipe
         cat.build(self.config.munki_repo_path, log=lambda m: None, icons=False)
-        results = []
-        for name in names:
-            self.log(f"--- {name}")
-            r = RecipeResult(name)
-            results.append(r)
-            try:
-                self.run_recipe(name, r)
-            except Exception as e:  # keep going with the other recipes
-                r.status, r.error = "wrapper error", str(e)
-                if self.git.current_branch() != self.base:
-                    self.git.run("checkout", "-q", "-f", self.base, check=False)
+        # AutoPkg 2.9 makes CACHE_DIR without exist_ok: runs starting together on
+        # a fresh runner race for it, and the losers fail with FileExistsError.
+        os.makedirs(self.autopkg.cache_dir, exist_ok=True)
+        works = [_Work(name, RecipeResult(name)) for name in names]
+        jobs = max(1, min(self.jobs, len(works)))
+        self.log(f"{len(works)} recipe(s), {jobs} at a time")
+        with ThreadPoolExecutor(jobs) as pool:
+            done = {pool.submit(self._passes, w): w for w in works}
+            for future in as_completed(done):
+                w = done[future]
+                self.log(f"  {w.name}: {w.r.status or 'imported'}" + (f": {w.r.error}" if w.r.error else ""))
+        self._check_claims(works)
+        for w in works:
+            r = w.r
+            self.log(f"--- {w.name}")
+            if not r.status:
+                try:
+                    self._propose(w)
+                except Exception as e:  # keep going with the other recipes
+                    r.status, r.error = "wrapper error", str(e)
+                    if self.git.current_branch() != self.base:
+                        self.git.run("checkout", "-q", "-f", self.base, check=False)
             self.log(f"    {r.status}" + (f": {r.error}" if r.error else "")
                      + (f" ({r.name} {r.version}, PR #{r.pr})" if r.pr else ""))
-        return results
+        self._sweep(works)
+        return [w.r for w in works]
 
-    def run_recipe(self, name, r):
-        ap = self.autopkg
-        recipe_id = recipe_identifier(self.overrides[name])
+    def _passes(self, w):
+        """Both AutoPkg passes of one recipe; in a worker thread, so: no git, no
+        GitHub, only this recipe's cache folder and what AutoPkg writes."""
+        try:
+            self._run_passes(w)
+        except Exception as e:  # keep going with the other recipes
+            w.r.status, w.r.error = "wrapper error", str(e)
+
+    def _run_passes(self, w):
+        ap, name, r = self.autopkg, w.name, w.r
+        recipe_id = w.recipe_id = recipe_identifier(self.overrides[name])
         if os.path.exists(ap.marker(recipe_id)):
             ap.forget_downloads(recipe_id)
             ap.clear_marker(recipe_id)
@@ -346,7 +405,7 @@ class Runner:
 
         # DOWNLOAD_MISSING_FILE is an AutoPkg 3.0 setting; 2.9 ignores it, with
         # the same results (docs/design.md, "Experiment: two-pass wrapper").
-        check = ap.run(name, "--check", "-k", "DOWNLOAD_MISSING_FILE=false")
+        check = w.check = ap.run(name, "--check", "-k", "DOWNLOAD_MISSING_FILE=false", timeout=self.timeout)
         if check.failures:
             r.status, r.error = "check failed", check.failures[0]
             return
@@ -363,57 +422,101 @@ class Runner:
                         os.unlink(p)
                 r.notes.append(f"placeholder {os.path.basename(path)} removed before the full pass")
 
-        before = self.changes()
         ap.set_marker(recipe_id)
-        full = ap.run(name, "--post", POST)
+        full = w.full = ap.run(name, "--post", POST, timeout=self.timeout)
+        w.claims = self._claims(full)
         if full.failures:
-            self.discard(before)
             ap.forget_downloads(recipe_id)
             ap.clear_marker(recipe_id)
             r.status, r.error = "failed", full.failures[0]
             r.notes.append("changes discarded, downloads forgotten")
             return
         if not full.imported:
-            self.discard(before)
             ap.clear_marker(recipe_id)
             r.status = "changed, nothing imported"  # state left as is: docs/design.md, section 5
             return
-
         r.uploaded = [u.get("status", "") for u in full.uploaded]
         if not full.uploaded:
             # MunkiImporter imported, but the uploader didn't report: never commit a
             # pkginfo that may point at a local file.
-            self.discard(before)
-            ap.forget_downloads(recipe_id)
-            ap.clear_marker(recipe_id)
-            r.status, r.error = "failed", f"imported, but {POST} reported nothing"
-            return
-        downloads = check.downloads + [p for p in ap.download_files(recipe_id) if p not in check.downloads]
-        ds.save(self.layout.state_dir, recipe_id, downloads)
+            self._fail(w, f"imported, but {POST} reported nothing")
+        # else: imported, its PR comes next (status still empty)
+
+    def _fail(self, w, error):
+        """A recipe failed after its full pass: forget its downloads, so the next
+        run sees the update again. Its files go in the sweep."""
+        self.autopkg.forget_downloads(w.recipe_id)
+        self.autopkg.clear_marker(w.recipe_id)
+        w.r.status, w.r.error = "failed", error
+
+    def _claims(self, full):
+        """The files MunkiImporter's report names, relative to the repo root. An
+        icon it found already in the repo is named too, unchanged."""
+        claims = set()
+        for row in full.imported:
+            for key, folder in (("pkginfo_path", "pkgsinfo"), ("pkg_repo_path", "pkgs"),
+                                ("icon_repo_path", "icons")):
+                if row.get(key):
+                    claims.add(os.path.normpath(os.path.join(self.munki_rel, folder, row[key])))
+        return claims
+
+    def _check_claims(self, works):
+        """Two imports that name the same new pkginfo raced for it (MunkiImporter
+        picks a free name, then writes): neither can be trusted. A new icon
+        named twice is the same app's icon (recipes of one app): it goes in
+        the first PR."""
+        pkgsinfo = os.path.join(self.munki_rel, "pkgsinfo") + os.sep
+        new = {p for p in self.changes() if p.startswith(pkgsinfo)}
+        owners = {}
+        for w in works:
+            if not w.r.status:
+                for path in w.claims & new:
+                    owners.setdefault(path, []).append(w)
+        for path, ws in owners.items():
+            if len(ws) > 1:
+                for w in ws:
+                    if not w.r.status:
+                        others = ", ".join(o.name for o in ws if o is not w)
+                        self._fail(w, f"{path} was also written by {others}")
+
+    def _propose(self, w):
+        ap, name, r, full = self.autopkg, w.name, w.r, w.full
+        downloads = w.check.downloads + [p for p in ap.download_files(w.recipe_id) if p not in w.check.downloads]
+        state = {self.git.rel(p) for p in ds.save(self.layout.state_dir, w.recipe_id, downloads)}
         imported = full.imported[0]
         r.name, r.version = str(imported.get("name", "")), str(imported.get("version", ""))
-        r.paths = sorted(self.changes() - before)
+        r.paths = sorted((w.claims & self.changes()) | state)
         r.branch = f"autopkg/{branch_slug(name.removesuffix('.munki'))}-{branch_slug(r.version)}"
         pkginfo = self._read_pkginfo(imported)
         try:
             pr = propose(self.git, self.gh, branch=r.branch, base=self.base, paths=r.paths,
                          title=f"Update {r.name or name} to {r.version}",
-                         body=pr_body(name, recipe_id, imported, pkginfo, full.uploaded, downloads, r.paths),
-                         kind="autopkg", key=recipe_id, version=r.version, log=self.log)
+                         body=pr_body(name, w.recipe_id, imported, pkginfo, full.uploaded, downloads, r.paths),
+                         kind="autopkg", key=w.recipe_id, version=r.version, log=self.log)
         except Exception as e:
             # The branch may not exist remotely: next run starts over (marker kept clear,
             # downloads forgotten, so the update is seen again).
-            self.discard(before)
-            ap.forget_downloads(recipe_id)
-            ap.clear_marker(recipe_id)
-            r.status, r.error = "push failed", str(e)
+            self._fail(w, str(e))
+            r.status = "push failed"
             return
         if pr:
             r.pr, r.pr_url = pr["number"], pr.get("html_url", "")
         r.status = "imported"
         # Only now is the import safely recorded (on a branch); until here a crash
         # leaves the marker and the next run starts this recipe over.
-        ap.clear_marker(recipe_id)
+        ap.clear_marker(w.recipe_id)
+
+    def _sweep(self, works):
+        """Discard what the run leaves in the working tree. Each imported
+        recipe's files went to its branch; what's left belongs to failed
+        recipes, or to a run that died before its report named anything."""
+        left = self.changes()
+        unnamed = sorted(left - set().union(*(w.claims for w in works)))
+        if left:
+            self.log(f"discarded {len(left)} file(s) of failed recipes")
+        if unnamed:
+            self.log(f"warning: no report named {', '.join(unnamed)}")
+        self.discard(set())
 
     def _read_pkginfo(self, imported):
         rel = imported.get("pkginfo_path")

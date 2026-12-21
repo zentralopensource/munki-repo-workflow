@@ -13,6 +13,8 @@ import json
 import os
 import plistlib
 import shutil
+import subprocess
+import time
 
 import macos
 import pytest
@@ -40,6 +42,7 @@ class Env:
         self.cache = tmp_path / "cache"
         self.prefs = str(tmp_path / "prefs.plist")
         self.gh = FakeGitHub()
+        self.logs = []
 
     def setup(self):
         autopkg.setup(self.config, self.prefs, [macos.AUTOPKG], cache_dir=str(self.cache),
@@ -78,12 +81,12 @@ class Env:
         git(self.root, "add", "-A")
         git(self.root, "commit", "-q", "-m", message)
 
-    def runner(self, gh=True, keys=()):
+    def runner(self, gh=True, keys=(), jobs=4, timeout=None):
         return autopkg.Runner(self.config, self.autopkg(*keys), Git(self.root), self.gh if gh else None,
-                              log=lambda m: None)
+                              log=self.logs.append, jobs=jobs, timeout=timeout)
 
-    def run(self, *names, keys=()):
-        return self.runner(keys=keys).run(list(names) or None)
+    def run(self, *names, keys=(), jobs=4, timeout=None):
+        return self.runner(keys=keys, jobs=jobs, timeout=timeout).run(list(names) or None)
 
     def downloads(self, recipe_id):
         return self.cache / recipe_id / "downloads"
@@ -319,6 +322,61 @@ def test_no_github_commits_locally(env):
     assert r.status == "imported" and r.pr is None
     assert git(env.root, "rev-parse", "--verify", "autopkg/Tool-1.0").strip()
     assert "autopkg/Tool-1.0" not in git(env.root, "ls-remote", "--heads", "origin")
+
+
+def test_parallel_imports_commit_only_their_own_files(env):
+    env.publish("App", "1.0")
+    env.add_recipe("App.munki")
+    results = env.run(jobs=2)
+    assert "2 recipe(s), 2 at a time" in env.logs
+    assert [(r.recipe, r.status, r.pr) for r in results] == [("App.munki", "imported", 1),
+                                                             ("Tool.munki", "imported", 2)], results
+    # each branch: its own pkginfo and download state, nothing of the other recipe's
+    for name in ("App", "Tool"):
+        files = git(env.root, "diff", "--name-only", "main", f"origin/autopkg/{name}-1.0").split()
+        assert len(files) == 2, files
+        assert files[0].startswith(f"autopkg/download-state/local.munki.{name}/")
+        assert files[1] == f"munki_repo/pkgsinfo/apps/{name}/{name}-1.0.plist"
+    assert env.status() == "" and env.local_installers() == []
+    assert len(env.bucket_objects()) == 2
+
+
+def test_parallel_failure_leaves_the_other_alone(env):
+    env.publish("App", "1.0", data=b"<html>Service unavailable</html>")  # not a disk image
+    env.add_recipe("App.munki")
+    app, tool = env.run(jobs=2)
+    assert app.status == "failed" and "MunkiImporter" in app.error, app
+    assert tool.status == "imported" and tool.pr == 1, tool
+    assert list(env.gh.pulls) == [1] and env.status() == "" and env.local_installers() == []
+    assert not env.downloads("local.munki.App").exists() and env.downloads("local.munki.Tool").exists()
+
+
+def test_timeout_kills_the_run_and_its_files_are_discarded(env, tmp_path):
+    hang = tmp_path / "hang-cli.sh"  # the uploader never returns: MunkiImporter's files are written
+    hang.write_text("#!/bin/sh\nsleep 600\n")
+    hang.chmod(0o755)
+    start = time.time()
+    [r] = env.run(keys=(f"MUNKI_REPO_WORKFLOW_CLI={hang}",), timeout=20)
+    assert time.time() - start < 60
+    assert r.status == "failed" and r.error == "timed out after 20 s", r
+    # AutoPkg and the uploader it started were killed, as a process group
+    assert subprocess.run(["pgrep", "-f", str(hang)], capture_output=True).stdout == b""
+    # the killed run's report named nothing: its pkginfo went in the sweep
+    assert "warning: no report named munki_repo/pkgsinfo/apps/Tool/Tool-1.0.plist" in env.logs
+    assert env.status() == "" and env.local_installers() == [] and env.gh.pulls == {}
+    assert not env.downloads("local.munki.Tool").exists()
+    assert not (env.cache / "local.munki.Tool" / autopkg.PENDING_MARKER).exists()
+
+
+def test_two_imports_of_one_pkginfo_both_fail(env):
+    runner = env.runner()
+    rel = "munki_repo/pkgsinfo/apps/Tool/Tool-1.0.plist"
+    write_pkginfo(env.repo, "apps/Tool/Tool-1.0.plist", name="Tool", version="1.0")
+    a, b = (autopkg._Work(n, autopkg.RecipeResult(n), recipe_id=f"local.munki.{n}", claims={rel})
+            for n in ("A.munki", "B.munki"))
+    runner._check_claims([a, b])
+    assert (a.r.status, a.r.error) == ("failed", f"{rel} was also written by B.munki")
+    assert (b.r.status, b.r.error) == ("failed", f"{rel} was also written by A.munki")
 
 
 def test_summary(env):

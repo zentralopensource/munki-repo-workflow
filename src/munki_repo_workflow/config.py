@@ -23,6 +23,10 @@ silently falling back to a default.
     rollout_delay_days = 7
     shards = { modulo = 10, default = 0, tags = { Canary = 10 } }
 
+    [autopkg]                                 # optional
+    jobs = 1                                  # recipes run at the same time
+    timeout_minutes = 60                      # per AutoPkg pass of one recipe
+
     [prune]                                   # optional
     grace_days = 7
     max_deletes = 50
@@ -79,6 +83,12 @@ class LifecycleConfig:
 
 
 @dataclass(frozen=True)
+class AutoPkgConfig:
+    jobs: int = 1
+    timeout_minutes: int = 60
+
+
+@dataclass(frozen=True)
 class PruneConfig:
     grace_days: int = 7
     max_deletes: int = 50
@@ -96,6 +106,7 @@ class Config:
     munki_repo: str = "munki_repo"
     zentral: ZentralConfig | None = None
     lifecycle: LifecycleConfig = LifecycleConfig()
+    autopkg: AutoPkgConfig = AutoPkgConfig()
     prune: PruneConfig = PruneConfig()
     notify: NotifyConfig = NotifyConfig()
 
@@ -235,6 +246,15 @@ def _read_lifecycle(t):
     return lifecycle
 
 
+def _read_autopkg(t):
+    autopkg = AutoPkgConfig(
+        jobs=t.int("jobs", 1, minimum=1, maximum=16),
+        timeout_minutes=t.int("timeout_minutes", 60, minimum=1),
+    )
+    t.done()
+    return autopkg
+
+
 def _read_prune(t):
     prune = PruneConfig(
         grace_days=t.int("grace_days", 7, minimum=1),
@@ -263,6 +283,7 @@ def parse(data, path):
     bucket = _read_bucket(t.table("bucket", required=True))
     zentral = t.table("zentral")
     lifecycle = t.table("lifecycle")
+    autopkg = t.table("autopkg")
     prune = t.table("prune")
     notify = t.table("notify")
     config = Config(
@@ -271,6 +292,7 @@ def parse(data, path):
         bucket=bucket,
         zentral=_read_zentral(zentral) if zentral else None,
         lifecycle=_read_lifecycle(lifecycle) if lifecycle else LifecycleConfig(),
+        autopkg=_read_autopkg(autopkg) if autopkg else AutoPkgConfig(),
         prune=_read_prune(prune) if prune else PruneConfig(),
         notify=_read_notify(notify) if notify else NotifyConfig(),
     )

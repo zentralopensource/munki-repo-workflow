@@ -130,6 +130,8 @@ def cmd_config_check(args):
     shards = (f", shards modulo {lc.shards.modulo} default {lc.shards.default} tags {lc.shards.tags}"
               if lc.shards else "")
     log(f"  lifecycle    {' → '.join(reversed(lc.catalogs))} after {lc.rollout_delay_days} days{shards}")
+    log(f"  autopkg      {config.autopkg.jobs} recipe(s) at a time, "
+        f"{config.autopkg.timeout_minutes} min per pass")
     log(f"  prune        grace {config.prune.grace_days} days, at most {config.prune.max_deletes} deletes")
     log(f"  notify       Slack webhook from ${config.notify.slack_webhook_secret}")
     return 0

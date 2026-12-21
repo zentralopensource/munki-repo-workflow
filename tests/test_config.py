@@ -24,6 +24,10 @@ catalogs = ["production", "testing"]
 rollout_delay_days = 7
 shards = { modulo = 10, default = 0, tags = { Canary = 10 } }
 
+[autopkg]
+jobs = 4
+timeout_minutes = 30
+
 [prune]
 grace_days = 7
 max_deletes = 50
@@ -54,6 +58,7 @@ def test_full_example(tmp_path):
     assert c.zentral.fqdn == "acme.zentral.cloud" and c.zentral.repository_id == 1
     assert c.lifecycle.catalogs == ("production", "testing")
     assert c.lifecycle.shards.modulo == 10 and c.lifecycle.shards.tags == {"Canary": 10}
+    assert c.autopkg.jobs == 4 and c.autopkg.timeout_minutes == 30
     assert c.prune.max_deletes == 50
     assert c.notify.slack_webhook_secret == "SLACK_WEBHOOK_URL"
     assert c.munki_repo_path == str(tmp_path / "munki_repo")
@@ -66,6 +71,7 @@ def test_minimal_gets_defaults(tmp_path):
     assert c.zentral is None
     assert c.lifecycle.catalogs == ("production", "testing")
     assert c.lifecycle.rollout_delay_days == 7 and c.lifecycle.shards is None
+    assert c.autopkg.jobs == 1 and c.autopkg.timeout_minutes == 60
     assert c.prune.grace_days == 7
     assert c.notify.slack_webhook_secret == "SLACK_WEBHOOK_URL"  # the default
 
@@ -91,6 +97,9 @@ def test_minimal_gets_defaults(tmp_path):
     (MINIMAL + "[lifecycle]\nshards = { modulo = 10, default = 11 }\n", "at most 10"),
     (MINIMAL + "[lifecycle]\nshards = { modulo = 10, default = 0, tags = { Canary = 11 } }\n", "from 0 to 10"),
     (MINIMAL + "[lifecycle]\nshards = { modulo = 10, default = 0, extra = 1 }\n", "unknown keys: extra"),
+    (MINIMAL + "[autopkg]\njobs = 0\n", "at least 1"),
+    (MINIMAL + "[autopkg]\njobs = 17\n", "at most 16"),
+    (MINIMAL + "[autopkg]\ntimeout_minutes = 0\n", "at least 1"),
     (MINIMAL + "[prune]\ngrace_days = 0\n", "at least 1"),
     (MINIMAL + "[notify]\nslack_webhook_secret = 'https://hooks.slack.com/x'\n", "name of an env var"),
     ('schema = "com.zentral.munki.config/v1"\nmunki_repo = "../elsewhere"\n[bucket]\nurl = "s3://b"',

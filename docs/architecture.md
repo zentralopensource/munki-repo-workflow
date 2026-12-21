@@ -105,7 +105,7 @@ on the runners, separate from AutoPkg's bundled Python.
 | `store` | the bucket: create-only put (single PUT / multipart), HEAD checks, listing, overwrite (catalogs, icons), delete (prune); S3 and R2 through boto3; a folder store for tests |
 | `installer` | puts an installer under `pkgs/<dir>/<sha256>/<file>` and rewrites `installer_item_location` / `uninstaller_item_location` in the pkginfo |
 | `downloadstate` | schema `com.zentral.autopkg.download/v1`: read/write entries, restore (sparse file + `.info.json` + xattrs), save, clean-up (keep the newest entry per recipe and file) |
-| `autopkg` | writes AutoPkg prefs, adds recipe repos, runs the two-pass loop (pending marker, guards), parses reports, seed-state, verifies and updates trust info |
+| `autopkg` | writes AutoPkg prefs, adds recipe repos, runs the two-pass loop (pending marker, guards; `[autopkg] jobs` recipes at a time), parses reports, seed-state, verifies and updates trust info |
 | `git`, `github` | one branch per app and version, commit, push, open/update PRs found by a marker in their body, close a superseded PR |
 | `catalogs` | what `makecatalogs -s` does, in Python (compared with Munki's own in the tests), inventory check against one bucket listing, publishes `catalogs/`, `icons/`, `client_resources/`, calls Zentral's sync API and waits for its task |
 | `check` | PR checks: pkginfo, catalogs, shards, installer locations in the bucket, download state |
@@ -188,6 +188,10 @@ repository_id = 1
 catalogs = ["production", "testing"]    # oldest first
 rollout_delay_days = 7
 shards = { modulo = 10, default = 0, tags = { Canary = 10 } }
+
+[autopkg]
+jobs = 4                                  # recipes run at the same time (default 1)
+timeout_minutes = 60                      # per AutoPkg pass of one recipe
 
 [prune]
 grace_days = 7

@@ -339,10 +339,14 @@ in the current setup. If it is imported, its new hash gives it a new key.
 1. Rebuild the AutoPkg cache from the download state in git, only for
    downloads missing from the cache (section 5).
 2. `makecatalogs -s` from the pkgsinfo on `main`.
-3. `autopkg run --post …/S3Uploader` for each override. New installers are
-   in the bucket as soon as their recipe finishes.
-4. Commit the recipe's pkgsinfo **and its download-state file**, and open
-   one PR per app.
+3. `autopkg run --post …/S3Uploader` for each override, up to
+   `[autopkg] jobs` at the same time in the one working tree. New
+   installers are in the bucket as soon as their recipe finishes. Each
+   recipe's files are the ones its `--report-plist` names, not a diff of
+   the working tree, which the other recipes change at the same time
+   ("Experiment: parallel runs").
+4. Then one recipe at a time: commit its pkgsinfo **and its download-state
+   file**, and open one PR per app.
 5. After a merge, the build job publishes the catalogs (section 4).
 
 A rejected PR costs nothing. The next run starts from `main`, imports the
@@ -353,8 +357,11 @@ PR.
 `MunkiImporter` has already written a pkginfo pointing at the local, unhashed
 path, and the installer is still in the local `pkgs/` folder. The run
 wrapper must discard a failed recipe's changes (`git checkout` / `git clean`
-of its pkginfo and of `pkgs/`) and never commit them. If one slips through
-anyway, the build's inventory check catches it (experiment case 6).
+of its pkginfo and of `pkgs/`) and never commit them. It does so once every
+recipe is done: each imported recipe's files are on its branch by then, so
+whatever is left in the working tree belongs to a failed recipe, or to a
+run killed before its report named anything. If one slips through anyway,
+the build's inventory check catches it (experiment case 6).
 
 Installers from unmerged PRs are in the bucket, but no catalog references
 them, so Zentral never serves them to clients.
@@ -770,6 +777,40 @@ and the same downloads. The only difference in bytes is Shottr's DMG, now
 prototype removed: the same status in all eight cases, the same downloads
 (S1 3 567 699 B, S3/S4 0, S5 980 423, S6–S8 2 587 276 each), a clean
 working tree and an empty local `pkgs/` after each run.
+
+## Experiment: parallel runs
+
+2026-12-21, AutoPkg 2.9.0. Can full passes run at the same time in one
+Munki repo, if each recipe's files come from its `--report-plist` instead of
+from `git status` around it? Harness:
+[experiments/parallel-runs](../experiments/parallel-runs/), with the tests'
+vendor server, installers and fixture recipes: 8 overrides (6 flat
+packages, an app in a disk image, and the same with `extract_icon`).
+
+| Case | Result |
+| --- | --- |
+| one after the other | 9 new files (8 pkginfo, 1 icon), each named by its run's report |
+| 8 at once, uploads slowed by 2 s, 8 rounds | the same every round; no file named by two reports; each pkginfo at its hash key, in the bucket |
+| 8 at once, with failures | bad download: MunkiImporter writes nothing. Upload fails: the report still names the pkginfo and installer. Run killed after MunkiImporter: AutoPkg writes an empty report at the start and the full one at the end, so its 2 files are named by no report |
+
+MunkiImporter only creates files, and S3Uploader rewrites only the pkginfo
+MunkiImporter just created: no existing file changed in any case. So
+`autopkg run` runs the passes of `[autopkg] jobs` recipes at a time, then
+opens the PRs one by one, then discards what is left (section 3).
+
+Two more things the library's tests found with several runs at once:
+
+- AutoPkg 2.9 creates `CACHE_DIR` with `os.makedirs` and no `exist_ok`. On
+  a fresh runner, runs that start together race for it and the losers fail
+  with `FileExistsError`. The runner creates it before starting AutoPkg.
+- Every run writes `autopkg_results.plist` in `CACHE_DIR`; with several at
+  once, the last one wins. Nothing reads it: the runner reads each run's
+  own `--report-plist`.
+
+Not covered: two recipes importing the same `name` and version at once.
+MunkiImporter picks a free pkginfo name (`__1`, …) by checking the disk,
+then writes, so they could race. The runner fails both if their reports
+name the same pkginfo; one recipe per app avoids it.
 
 ## AutoPkg 3.0 adoption
 

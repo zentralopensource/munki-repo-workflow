@@ -29,8 +29,8 @@ architecture doc is in the library, with reusable workflows for each job.
     `Content-MD5` on parts), listing, overwrite (catalogs), delete (prune)
   - `installer`: `installer put`, an imported installer to its SHA-256
     key, and the pkginfo rewritten
-  - `autopkg`: `autopkg setup`, `run` (the two-pass run, one PR per app and
-    version), `seed-state`, `trust-info update` / `verify`
+  - `autopkg`: `autopkg setup`, `run` (the two-pass run, several recipes at a
+    time, one PR per app and version), `seed-state`, `trust-info update` / `verify`
   - `downloadstate`: the `com.zentral.autopkg.download/v1` entries: restore
     as sparse placeholders, save, clean up
   - `catalogs`: `catalogs build` (what `makecatalogs -s` does, in Python,

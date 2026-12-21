@@ -16,6 +16,10 @@ catalogs = ["production", "testing"]      # promoted towards the first; imports 
 rollout_delay_days = 7
 shards = { modulo = 10, default = 0, tags = { Canary = 10 } }
 
+[autopkg]
+jobs = 4                                  # recipes run at the same time (default 1)
+timeout_minutes = 60                      # per AutoPkg pass of one recipe
+
 [prune]
 grace_days = 7
 max_deletes = 50
