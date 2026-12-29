@@ -133,8 +133,14 @@ def restore(state_dir, recipe_id, downloads_dir):
 
 
 def read_headers(path):
-    """(ETag, Last-Modified) AutoPkg recorded for a download: from .info.json
-    (3.x), else from the xattrs (2.9)."""
+    """(ETag, Last-Modified) AutoPkg recorded for a download: from the xattrs,
+    else from .info.json. AutoPkg moves a new file into place for each
+    download, then writes its xattrs (2.9 and 3.0), so they always belong to
+    that file. 3.0 also rewrites .info.json; 2.9 leaves the one restore() wrote
+    for the placeholder, with the previous version's headers."""
+    headers = tuple(get_xattr(path, xattr_name) for _h, _k, xattr_name in HEADERS)
+    if any(headers):
+        return headers
     info = path + ".info.json"
     if os.path.exists(info):
         try:
@@ -142,9 +148,8 @@ def read_headers(path):
                 headers = json.load(f).get("http_headers", {})
         except (OSError, ValueError, AttributeError):
             headers = {}
-        if headers.get("ETag") or headers.get("Last-Modified"):
-            return headers.get("ETag", ""), headers.get("Last-Modified", "")
-    return tuple(get_xattr(path, xattr_name) for _h, _k, xattr_name in HEADERS)
+        return headers.get("ETag", ""), headers.get("Last-Modified", "")
+    return "", ""
 
 
 def save(state_dir, recipe_id, download_paths, now=None):

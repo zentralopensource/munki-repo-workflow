@@ -76,6 +76,27 @@ def test_headers_from_xattrs_when_no_info_json(tmp_path):
 
 
 @pytest.mark.requires("macos")
+def test_headers_of_an_update_over_a_placeholder(tmp_path):
+    state, downloads = tmp_path / "state", tmp_path / "downloads"
+    write(state, "r", "x.json", entry())
+    ds.restore(state, "r", downloads)
+    path = downloads / "App.dmg"
+
+    def download():  # AutoPkg moves a new file into place: the placeholder's xattrs are gone
+        path.unlink()
+        path.write_bytes(b"real")
+
+    # 2.9 writes the new headers as xattrs, and leaves the .info.json of the restore
+    download()
+    ds.set_xattr(str(path), "com.github.autopkg.last-modified", "Wed, 23 Dec 2026 22:09:41 GMT")
+    assert ds.read_headers(str(path)) == ("", "Wed, 23 Dec 2026 22:09:41 GMT")  # never the old ETag with it
+    # 3.0 writes them in both places; .info.json alone is enough
+    download()
+    (downloads / "App.dmg.info.json").write_text(json.dumps({"http_headers": {"ETag": '"new"'}}))
+    assert ds.read_headers(str(path)) == ('"new"', "")
+
+
+@pytest.mark.requires("macos")
 def test_real_xattrs(tmp_path):
     path = tmp_path / "f"
     path.write_bytes(b"x")

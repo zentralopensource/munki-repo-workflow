@@ -199,6 +199,28 @@ def test_ephemeral_rerun_restores_and_gets_a_304(env):
     assert len(env.gh.pulls) == 1
 
 
+def test_ephemeral_update_records_the_new_headers(env):
+    env.run()
+    env.merge("autopkg/Tool-1.0")
+    shutil.rmtree(env.cache)  # a fresh hosted runner: 1.0 is restored as a placeholder
+    old_etag = env.vendor.files["Tool.pkg"][1]
+    data = env.publish("Tool", "2.0")
+    new_etag = env.vendor.files["Tool.pkg"][1]
+    assert new_etag != old_etag
+    [r] = env.run()
+    assert (r.status, r.version, r.restored) == ("imported", "2.0", ["Tool.pkg"]), r
+    env.merge("autopkg/Tool-2.0")
+    entry = ds.newest_entries(env.root / "autopkg/download-state", "local.munki.Tool")["Tool.pkg"][1]
+    assert (entry["sha256"], entry["etag"]) == (sha256(data), new_etag)
+    assert f"ETag `{new_etag}`" in env.gh.pulls[r.pr]["body"]
+    # so the next fresh runner downloads nothing
+    shutil.rmtree(env.cache)
+    mark = env.vendor.mark()
+    [r] = env.run()
+    assert r.status == "unchanged", r
+    assert env.vendor.answers("Tool.pkg", mark) == [304] and env.vendor.bytes_sent(mark) == 0
+
+
 def test_new_version_supersedes_the_open_pr(env):
     env.run()
     env.publish("Tool", "2.0")

@@ -522,7 +522,9 @@ Steps:
    download with 0 allocated blocks (`st_blocks == 0`). After a 304, the
    later steps would read zeros.
 4. **Save:** after a recipe's full pass succeeded, read ETag and
-   Last-Modified (from `.info.json` on 3.x, from the xattrs on 2.9), hash
+   Last-Modified (from the xattrs, which 2.9 and 3.0 both write on each new
+   file, else from `.info.json`; 3.0 rewrites that one too, but 2.9 leaves the
+   placeholder's, with the previous version's headers), hash
    the downloaded file, and add a new state file **in the app's PR**,
    next to the pkginfo. Saving after the check pass would make a failed import look
    "unchanged" next week, the one ordering mistake that silently loses
