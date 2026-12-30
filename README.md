@@ -1,8 +1,9 @@
 # munki-repo-workflow
 
 Tooling to run a Munki repository for Zentral without keeping installers
-in git. Status: **v0.1, not released yet**. Every command of the
-architecture doc is in the library, with reusable workflows for each job.
+in git: a library with a CLI, and reusable workflows for each job. The
+[releases](https://github.com/zentralopensource/munki-repo-workflow/releases)
+are what customer repos pin.
 
 - **Git** holds the metadata: pkgsinfo, AutoPkg overrides, download state.
 - **One bucket** (S3 or R2) holds the installers and the built catalogs.
@@ -17,7 +18,7 @@ architecture doc is in the library, with reusable workflows for each job.
 - [docs/design.md](docs/design.md) — the design: bucket layout, access,
   S3 vs R2, the post-processor, the run and PR flow, catalogs and prune,
   runners and the AutoPkg cache, with experiment results.
-- [docs/architecture.md](docs/architecture.md) — proposal: one library and
+- [docs/architecture.md](docs/architecture.md) — the architecture: one library and
   CLI, a processor shim, reusable workflows, thin customer repos, pinned
   installs.
 - [src/munki_repo_workflow/](src/munki_repo_workflow/) — the library and its CLI,
@@ -51,15 +52,8 @@ architecture doc is in the library, with reusable workflows for each job.
   `trust-info`, `import`), this repo's CI, and the release.
 - [examples/customer-repo/](examples/customer-repo/) — a customer repo:
   config, folders, caller workflows, and how to set one up.
-- [experiments/](experiments/) — reproducible checks, using small public
-  downloads and the fixture overrides in `experiments/fixtures`:
-  - `autopkg-sparse-cache`: rebuilding the AutoPkg cache from metadata
-  - `s3-uploader`: the post-processor against a folder or a local S3 server
-  - `autopkg-wrapper`: `autopkg run` end to end, with real AutoPkg
-
-```bash
-experiments/setup.sh    # shared AutoPkg prefs + recipe repos for the fixtures
-```
+- [experiments/real-bucket/](experiments/real-bucket/) — the store against a
+  real S3 or R2 bucket, run by hand: what the tests' local server can't show.
 
 ## Development
 
@@ -98,9 +92,6 @@ reusable workflows do), then the lint, every test (including a check of the
 workflows: actions pinned to a commit, inputs never pasted into scripts) and a
 wheel check, on every pull request, on Python 3.15 (`.python-version`). Its
 `Tests` check must pass before anything merges into `main`.
-
-The experiments call the CLI from `.venv/bin/munki-repo-workflow` (or
-`$MUNKI_REPO_WORKFLOW_CLI`).
 
 ## Releases
 

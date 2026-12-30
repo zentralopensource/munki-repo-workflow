@@ -1,6 +1,7 @@
 # CI design: storage, runners and AutoPkg cache
 
-Status: **draft**, 2026-11-17. Research and one experiment, nothing built yet.
+Status: **implemented** in the library, except the Mac mini runner and the
+per-job R2 credentials. First draft: 2026-11-17.
 
 ## Summary
 
@@ -344,7 +345,7 @@ in the current setup. If it is imported, its new hash gives it a new key.
    installers are in the bucket as soon as their recipe finishes. Each
    recipe's files are the ones its `--report-plist` names, not a diff of
    the working tree, which the other recipes change at the same time
-   ("Experiment: parallel runs").
+   ("Parallel runs" below).
 4. Then one recipe at a time: commit its pkgsinfo **and its download-state
    file**, and open one PR per app.
 5. After a merge, the build job publishes the catalogs (section 4).
@@ -361,7 +362,7 @@ of its pkginfo and of `pkgs/`) and never commit them. It does so once every
 recipe is done: each imported recipe's files are on its branch by then, so
 whatever is left in the working tree belongs to a failed recipe, or to a
 run killed before its report named anything. If one slips through anyway,
-the build's inventory check catches it (experiment case 6).
+the build's inventory check catches it.
 
 **AutoPkg's own output is kept, in the job log.** The job log shows one
 status line per recipe, plus the last lines of AutoPkg's output when a pass
@@ -510,7 +511,7 @@ Steps:
      AutoPkg 3.x) and as the `com.github.autopkg.etag` /
      `com.github.autopkg.last-modified` xattrs (read by 2.9, and by 3.0 as
      a fallback when `.info.json` is missing). The same restore then works
-     on either version (experiment R1–R5).
+     on either version (see "Sparse placeholders" below).
 
    Never replace a real file. On the Mac mini this step does nothing.
 2. **Check pass:** `autopkg run --check -k DOWNLOAD_MISSING_FILE=false`.
@@ -533,7 +534,7 @@ Steps:
    as changed, and the re-import finds the installer already in the bucket.
 
 **The cache must never be ahead of git.** The same mistake exists on the
-cache side, and the wrapper prototype ran into it (experiment, case S6/S7).
+cache side, and the wrapper prototype ran into it.
 If the full pass fails after the check pass has fetched a new download,
 AutoPkg's cache already holds that download with its new ETag. The next
 check pass answers 304, calls it "unchanged", and the update is never
@@ -564,9 +565,8 @@ Guard rails:
   two places it can check (the `http_headers` key of `.info.json`, and the
   two xattrs). If neither is found when saving, it saves nothing, and the
   worst case is downloading that file again next time.
-- **Metadata is what makes it work.** A sparse file with no metadata
-  (experiment R4) gets no conditional request, so the full file is
-  downloaded every time. It's still reported as unchanged, because the size
+- **Metadata is what makes it work.** A sparse file with no metadata gets no
+  conditional request, so the full file is downloaded every time. It's still reported as unchanged, because the size
   matches, and the placeholder stays sparse.
 - **A download that changed without an import** (a same-version rebuild, a
   CDN that rotates ETags) has no PR to carry its state. Leave the old state:
@@ -582,8 +582,7 @@ Guard rails:
 - **Upstream PR to remove the hack:** have `URLDownloader` send the
   conditional headers whenever `.info.json` exists and
   `DOWNLOAD_MISSING_FILE` is false. Today `produce_etag_headers` requires the
-  file to exist (case D below). With that change, step 1 no longer needs
-  the sparse file.
+  file to exist. With that change, step 1 no longer needs the sparse file.
 
 The same two-pass wrapper runs everywhere. On the Mac mini, steps 1–2 are a
 no-op.
@@ -608,85 +607,86 @@ never gets ahead of what is merged.
 | Lifecycle (weekly) | any | the lifecycle script: promotion and pruning of pkgsinfo; deletes download-state entries except the newest per recipe and file |
 | Prune (weekly) | any | unreferenced objects (`main` + open PRs) older than the grace period; `autopkg clear-cache` of stale downloads on the Mac mini |
 
-## Experiment: sparse placeholders
+## Earlier experiments
 
-2026-11-17, on a train connection. AutoPkg **3.0.0 run from source**
-(Python 3.12 venv; the release bundles 3.11.9), with the fixture overrides, a
-scratch cache and a scratch Munki repo. A curl wrapper (`CURL_PATH`) logged
-the HTTP status, bytes transferred, and whether a conditional request was
-sent. Harness: [experiments/autopkg-sparse-cache](../experiments/autopkg-sparse-cache/).
+Four experiments, between 2026-11-17 and 2026-12-21, settled the choices
+above. Their harnesses are gone: the library's tests cover what the pipeline
+relies on, with the real AutoPkg (2.9 in CI). The scripts and the full
+results are in the git history, in `experiments/` and in this document
+[as of v0.3.1](https://github.com/zentralopensource/munki-repo-workflow/tree/v0.3.1/experiments).
 
-Recipes:
+### Sparse placeholders
 
-- `dockutil.munki`: GitHub release, 0.98 MB
-- `AppCleaner.munki`: Sparkle feed → GitHub release asset, 4.1 MB
-- `Shottr.munki`: vendor web server shottr.cc, 2.6 MB
+AutoPkg 3.0.0 and 2.9.0, on three real downloads (a GitHub release, a Sparkle
+feed, a plain vendor server):
 
-All runs `--check` unless noted.
+- **A placeholder behaves like a warm cache.** A sparse file of the right
+  size, with ETag and Last-Modified, gets a 304, no bytes and a correct
+  "unchanged".
+- **The two headers are enough.** 3.0 reads them from a minimal `.info.json`,
+  or from the xattrs when there's none; 2.9 reads only the xattrs. Writing
+  both gives one restore for both versions.
+- **Without headers, nothing is saved:** the file is downloaded again, though
+  still reported as unchanged, because the size matches.
+- **Headers without the file save nothing either.** AutoPkg 3.0 only sends
+  the conditional request when the file exists.
+- **Changes are detected,** and the real download replaces the placeholder.
+- **A full pass on a placeholder** fails where the recipe verifies or unpacks
+  the download. Other recipes would import zeros, hence the guard before the
+  full pass.
 
-| Case | Setup | dockutil | AppCleaner | Shottr |
-| --- | --- | --- | --- | --- |
-| A cold | empty cache | 200, 980 423 B, changed | 200, 4 148 798 B, changed | 200, 2 586 936 B, changed |
-| B warm | real file + sidecar | **304, 0 B**, unchanged | **304, 0 B** | **304, 0 B** |
-| C sparse | sparse file + sidecar | **304, 0 B**, unchanged, file stays sparse | **304, 0 B**, stays sparse | **304, 0 B**, stays sparse |
-| D sidecar only | no file, `DOWNLOAD_MISSING_FILE=false` | 200, 980 423 B (no conditional header sent), unchanged, file not kept | 200, 4 148 798 B, same | 200, 2 586 936 B, same |
-| E vendor update | sparse file, stale ETag/Last-Modified in sidecar | conditional sent → 200, full download, **changed**, real file replaces placeholder | same | same |
-| F full run | sparse file, no `--check` | 304, then **CodeSignatureVerifier fails**, nothing imported | 304, then **Unarchiver fails** | not run (no signature check in chain) |
+### `S3Uploader`
 
-Conclusions:
+AutoPkg 2.9.0 and 3.0.0, with a folder and a local S3 server as the bucket:
 
-- **A sparse placeholder plus its sidecar behaves exactly like a warm cache**
-  (C = B): no installer bytes and a correct "unchanged", on GitHub's CDN and
-  on a plain vendor server. Shottr's version page (about 11.5 KB) is still
-  fetched every run, as it would be with a real cache.
-- **A sidecar alone is correct but saves nothing** (D). AutoPkg 3.0 only
-  sends the conditional headers when the file exists. That's the upstream PR
-  above.
-- **Changes are detected** (E), and the real download replaces the
-  placeholder.
-- **A full run on a placeholder fails loudly** where the chain verifies or
-  unpacks (F). Recipes without either (Shottr, jq) would carry zeros into
-  `MunkiImporter`, hence the zero-blocks guard before the full pass.
-- Trust info written by AutoPkg 2.9 verified fine under 3.0.
-
-## Experiment: S3Uploader
-
-2026-11-17. The prototype processor, run end to end with no downloads:
-
-- packages built with `pkgbuild`
-- imported by a local test recipe with `autopkg run --pkg … --post …/S3Uploader`
-- `makecatalogs -s` before each run
-
-Run with AutoPkg 2.9.0 against a local folder as the "bucket", and with
-AutoPkg 3.0.0 against a local S3 server ([moto](https://github.com/getmoto/moto)
-5.2.5) through aws CLI 2.36. Harness:
-[experiments/s3-uploader](../experiments/s3-uploader/). Both runs gave the
-same results:
-
-| Case | Imported | Uploader | Result |
-| --- | --- | --- | --- |
-| 1 new version, 6 KB (single PUT) | yes | stored | key `apps/S3UploaderTest/<sha256>/S3UploaderTest-1.0.pkg`, pkginfo rewritten, local `pkgs/` empty |
-| 2 same file again | no (hash match in catalogs) | not reached | nothing changes |
-| 3 new version, 20 MB (multipart) | yes | stored | multipart seen in the server log, CRC64NVME checksum and `sha256` metadata on the object |
-| 4 re-import after a rejected PR (pkginfo deleted) | yes | **already present** | no upload; the pkginfo points at the same key again |
-| 5 same version, rebuilt (different bytes) | no (receipt version match) | not reached | as in the current setup |
-| 6 bucket unavailable | yes | **error** | recipe fails (exit 70); pkginfo left with the local path, installer left in local `pkgs/`; the inventory check reports it missing |
-
-Every stored object, downloaded again, hashed to the SHA-256 in its key.
-
-Rerun on 2026-12-19 with the library instead of the prototype (the
-`S3Uploader` shim calling `munki-repo-workflow installer put`, boto3), on
-AutoPkg 2.9.0, against a folder and a local moto server: the same results
-for all six cases.
-
-Gotchas found:
-
-- `aws s3 cp --no-overwrite` on an existing key re-uploads all parts before
-  aborting, and exits 0 silently. Hence the HEAD before and after.
-- moto accepts a wrong `--checksum-sha256`, so S3's checksum check has to be
-  tested against real S3 or R2.
+- A new version is stored at its hash key, the pkginfo is rewritten, and the
+  local `pkgs/` is empty. Importing it again after a rejected PR finds the
+  installer already there, and uploads nothing.
+- **The same version rebuilt** (other bytes) isn't imported: MunkiImporter
+  finds the version in the catalogs through its receipts.
+- **If the bucket is unavailable,** the recipe fails, but its pkginfo and
+  installer stay in the working tree. The run has to discard them.
+- `aws s3 cp --no-overwrite` on an existing key uploads every part before it
+  gives up, and exits 0. Hence the HEAD before and after.
+- moto stores any checksum it's given: checksums have to be tested against a
+  real bucket ("Experiment: real buckets").
 - With **no** pkginfo left, Munki 7's `makecatalogs -s` keeps the old
-  `catalogs/all`. This only matters in an empty test repo.
+  `catalogs/all`.
+
+### Two-pass wrapper
+
+AutoPkg 3.0.0 and 2.9.0, with two real downloads in a throwaway repo:
+
+- Each changed file is downloaded exactly once: the full pass gets a 304.
+  Unchanged ones download nothing, with a kept cache or one rebuilt from git.
+- Branches of different apps merge in any order, without conflicts.
+- **After a failed upload,** the first prototype's next run said "unchanged"
+  and imported nothing: its cache was ahead of git. Hence deleting the
+  downloads of a failed recipe, and the marker for an interrupted one
+  (section 5).
+- 2.9 ignores `DOWNLOAD_MISSING_FILE=false`, with no visible effect.
+
+### Parallel runs
+
+AutoPkg 2.9.0, 8 recipes at once in one Munki repo:
+
+- **Each run's `--report-plist` names exactly the files it wrote,** in every
+  round, and no file is named twice. MunkiImporter only creates files, and
+  `S3Uploader` rewrites only the pkginfo just created. So `autopkg run` runs
+  the passes of `[autopkg] jobs` recipes at a time, then opens the PRs one by
+  one, then discards what is left (section 3).
+- **A failed upload's report** still names the pkginfo and the installer. **A
+  killed run's** names nothing: AutoPkg writes the full report only at the
+  end. Hence the final sweep.
+- AutoPkg 2.9 creates `CACHE_DIR` with no `exist_ok`: runs that start
+  together on a fresh runner race for it, and the losers fail with
+  `FileExistsError`. The runner creates it first.
+- Every run writes `autopkg_results.plist` in `CACHE_DIR`; the last one wins.
+  Nothing reads it.
+- **Two recipes importing the same `name` and version at once** could race:
+  MunkiImporter picks a free pkginfo name (`__1`, …) by checking the disk,
+  then writes. The runner fails both if their reports name the same pkginfo;
+  one recipe per app avoids it.
 
 ## Experiment: real buckets
 
@@ -721,118 +721,6 @@ checked empty afterwards. Parts of 5 MiB, to get a multipart upload from a
 What this changed in the store: single PUTs now send the SHA-256 checksum
 instead of `Content-MD5`. Sending both fails on R2, and SHA-256 on parts
 fails on R2, so multipart keeps `Content-MD5`.
-
-### Restoring from our own download state
-
-Same harness (`restore_cases.py`), `dockutil.munki` (GitHub release asset,
-980 423 B). After one real download, the script records the wrapper's state
-entry (file name, size, SHA-256, ETag, Last-Modified). It then wipes the
-recipe's cache, restores it from that entry in five ways, and runs
-`--check`:
-
-| Case | Restored | AutoPkg | Result |
-| --- | --- | --- | --- |
-| R1 | sparse file + `.info.json` as the wrapper first planned it (file name, size, headers; **no `download_url`**) | 3.0 | conditional sent, **304, 0 B**, unchanged |
-| R2 | sparse file + minimal `.info.json`: only `http_headers` {ETag, Last-Modified} | 3.0 | **304, 0 B**, unchanged |
-| R3 | sparse file + `com.github.autopkg.*` xattrs only, no `.info.json` | 3.0 | **304, 0 B**, unchanged (pre-3.0 fallback) |
-| R4 | sparse file, no metadata (control) | 3.0 | no conditional header, **200, 980 423 B**, still "unchanged" (size match); placeholder stays sparse |
-| R5 | sparse file + xattrs only | 2.9 | **304, 0 B**, unchanged |
-
-Conclusions:
-
-- `download_url`, `file_name` and `file_size` in `.info.json` are not
-  needed. Two headers plus a sparse file of the right size are enough.
-- Writing both the minimal `.info.json` and the xattrs gives one restore
-  that works on AutoPkg 2.9 and 3.0.
-- Without metadata (R4) there is no saving, only correctness. The metadata
-  is the part that matters.
-
-## Experiment: two-pass wrapper
-
-2026-11-17, with a prototype wrapper, since ported to the library as
-`munki-repo-workflow autopkg run`
-([`autopkg.py`](../src/munki_repo_workflow/autopkg.py)). For each recipe, it:
-
-1. restores missing downloads from the newest download-state entry
-2. runs the check pass
-3. for changed recipes only, runs the full pass with `--post S3Uploader`
-4. on import, adds a state entry and commits pkginfo + state on
-   `autopkg/<Name>-<version>`
-5. on failure, discards the changes and deletes the recipe's downloads
-
-Harness: [experiments/autopkg-wrapper](../experiments/autopkg-wrapper/).
-Setup: a throwaway git repo, AutoPkg 3.0.0, the real `dockutil.munki`
-(GitHub release) and `Shottr.munki` (vendor server) overrides, and a local
-folder as the bucket.
-
-| Case | Setup | Result | Installer bytes downloaded |
-| --- | --- | --- | --- |
-| S1 cold runner | no cache, no state | both imported and uploaded; branches `autopkg/dockutil-3.1.3`, `autopkg/Shottr-1.10.0` with pkginfo + state; worktree clean, local `pkgs/` empty | 3 567 359 (each file once: the full pass gets a 304) |
-| S2 merge | both branches merged into `main`, in reverse order | no conflicts | – |
-| S3 Mac mini | real cache kept | both unchanged (304); no full pass, no branch | 0 |
-| S4 ephemeral | cache deleted, rebuilt from git | both restored as placeholders, unchanged (304) | 0 |
-| S5 stale state | newer state entry with a wrong ETag on `main` | download changed, full pass, MunkiImporter finds it already in the repo: nothing imported, nothing committed, state left as is | 980 423 |
-| S6 upload fails | Shottr pkginfo and state removed from `main`, bucket unreachable | imported, then S3Uploader fails: changes discarded, downloads deleted, worktree clean, no branch | 2 586 936 |
-| S7 re-run | normal bucket | download seen as new again, imported, installer **already present** in the bucket, branch created | 2 586 936 |
-| S8 interrupted run | real cache + leftover marker | downloads deleted first, then imported again, branch rebuilt | 2 586 936 |
-
-**Before the fix**, S7 reported Shottr as "unchanged" and imported nothing:
-the cache-ahead-of-git problem described in section 5.
-
-In S1, dockutil's full pass re-checked the GitHub release with a 304: each
-changed file is downloaded exactly once. Shottr's version page (about 11 KB)
-is fetched on every pass, as with any cache.
-
-**Rerun on AutoPkg 2.9.0** (the installed release), 2026-12-19, with the
-library's `S3Uploader` shim and CLI: the same result in all eight cases,
-and the same downloads. The only difference in bytes is Shottr's DMG, now
-2 587 276 B (the vendor republished 1.10.0b). On 2.9:
-
-- the cache is restored from the `com.github.autopkg.*` xattrs alone; 2.9
-  doesn't read the `.info.json` sidecar. S4 still gets a 304 and downloads
-  nothing.
-- `-k DOWNLOAD_MISSING_FILE=false` on the check pass is ignored, with no
-  visible effect: in every changed case (S5–S8) the check pass downloads
-  the file once and the full pass gets a 304, as on 3.0.
-
-**Rerun with the library's `autopkg run`** (AutoPkg 2.9.0), 2026-12-19, the
-prototype removed: the same status in all eight cases, the same downloads
-(S1 3 567 699 B, S3/S4 0, S5 980 423, S6–S8 2 587 276 each), a clean
-working tree and an empty local `pkgs/` after each run.
-
-## Experiment: parallel runs
-
-2026-12-21, AutoPkg 2.9.0. Can full passes run at the same time in one
-Munki repo, if each recipe's files come from its `--report-plist` instead of
-from `git status` around it? Harness:
-[experiments/parallel-runs](../experiments/parallel-runs/), with the tests'
-vendor server, installers and fixture recipes: 8 overrides (6 flat
-packages, an app in a disk image, and the same with `extract_icon`).
-
-| Case | Result |
-| --- | --- |
-| one after the other | 9 new files (8 pkginfo, 1 icon), each named by its run's report |
-| 8 at once, uploads slowed by 2 s, 8 rounds | the same every round; no file named by two reports; each pkginfo at its hash key, in the bucket |
-| 8 at once, with failures | bad download: MunkiImporter writes nothing. Upload fails: the report still names the pkginfo and installer. Run killed after MunkiImporter: AutoPkg writes an empty report at the start and the full one at the end, so its 2 files are named by no report |
-
-MunkiImporter only creates files, and S3Uploader rewrites only the pkginfo
-MunkiImporter just created: no existing file changed in any case. So
-`autopkg run` runs the passes of `[autopkg] jobs` recipes at a time, then
-opens the PRs one by one, then discards what is left (section 3).
-
-Two more things the library's tests found with several runs at once:
-
-- AutoPkg 2.9 creates `CACHE_DIR` with `os.makedirs` and no `exist_ok`. On
-  a fresh runner, runs that start together race for it and the losers fail
-  with `FileExistsError`. The runner creates it before starting AutoPkg.
-- Every run writes `autopkg_results.plist` in `CACHE_DIR`; with several at
-  once, the last one wins. Nothing reads it: the runner reads each run's
-  own `--report-plist`.
-
-Not covered: two recipes importing the same `name` and version at once.
-MunkiImporter picks a free pkginfo name (`__1`, …) by checking the disk,
-then writes, so they could race. The runner fails both if their reports
-name the same pkginfo; one recipe per app avoids it.
 
 ## AutoPkg 3.0 adoption
 

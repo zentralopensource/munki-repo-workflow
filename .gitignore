@@ -2,8 +2,7 @@
 *.swp
 __pycache__/
 
-# Experiment work dirs (AutoPkg source, venvs, caches, scratch repos)
-experiments/work/
+# Results of experiments/real-bucket: error messages can name the bucket
 experiments/*/work/
 
 # Python tooling

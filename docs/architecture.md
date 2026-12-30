@@ -1,8 +1,8 @@
-# Architecture proposal: one Munki pipeline for every Zentral customer
+# Architecture: one Munki pipeline for every Zentral customer
 
-Status: **implemented in v0.1** (not released yet), 2026-12-19; proposed
-2026-11-17. It builds on [design.md](design.md) and on the
-[experiments](../experiments/). The prototypes it started from, the
+Status: **implemented**, and released since v0.1.0; proposed 2026-11-17. It
+builds on [design.md](design.md) and its experiments. The prototypes it
+started from, the
 `S3Uploader` processor and the two-pass wrapper, are now the library's
 [`S3Uploader` shim](../src/munki_repo_workflow/autopkg_recipes/SharedProcessors/S3Uploader.py)
 and [`autopkg run`](../src/munki_repo_workflow/autopkg.py).
@@ -347,7 +347,8 @@ client already runs with that setting.
    per repo?
 3. R2 for every customer (no egress fees, credential broker), or S3 +
    CloudFront where the customer is on AWS anyway?
-4. Should `publish` also upload `pkgsinfo/` (Zentral falls back to it when
-   `catalogs/all` is missing), or only catalogs?
+4. ~~Should `publish` also upload `pkgsinfo/` (Zentral falls back to it when
+   `catalogs/all` is missing), or only catalogs?~~ **Only catalogs**, with
+   the icons and client resources.
 5. ~~GitHub App: shared, or one per customer?~~ **One per customer, never
    shared** (section 4).

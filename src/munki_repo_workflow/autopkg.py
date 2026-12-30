@@ -14,9 +14,8 @@ The customer repo's layout, relative to munki-repo-workflow.toml:
 2. Check pass: `autopkg run --check`. Unchanged downloads stop here.
 3. Full pass, only for changed recipes, with `--post S3Uploader`.
    Placeholders are removed first: the full pass must never read zeros.
-   The files a run wrote are the ones its --report-plist names
-   (experiments/parallel-runs), not a diff of the working tree, which
-   other recipes change at the same time.
+   The files a run wrote are the ones its --report-plist names, not a
+   diff of the working tree, which other recipes change at the same time.
    On failure: forget its downloads.
 
 Then, one recipe at a time, in order: on import, save the download state,
@@ -501,7 +500,7 @@ class Runner:
         r.restored = ds.restore(self.layout.state_dir, recipe_id, ap.downloads_dir(recipe_id))
 
         # DOWNLOAD_MISSING_FILE is an AutoPkg 3.0 setting; 2.9 ignores it, with
-        # the same results (docs/design.md, "Experiment: two-pass wrapper").
+        # the same results (docs/design.md, "Two-pass wrapper").
         check = w.check = ap.run(name, "--check", "-k", "DOWNLOAD_MISSING_FILE=false", timeout=self.timeout,
                                  save_as=self._save_as(name, "check"))
         if check.failures:

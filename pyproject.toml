@@ -40,7 +40,6 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["experiments"]
 
 [tool.ruff.per-file-target-version]
 # AutoPkg imports the processor shim into its own bundled Python (3.10 in
