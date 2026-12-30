@@ -17,10 +17,6 @@ NO_INSTALLER_TYPES = ("nopkg", "apple_update_metadata")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-class PkginfoError(Exception):
-    pass
-
-
 @dataclass
 class Pkginfo:
     path: str      # relative to the Munki repo, e.g. pkgsinfo/apps/Firefox-146.0.plist
