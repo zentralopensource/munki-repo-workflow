@@ -254,6 +254,17 @@ def test_dmg_and_yaml_override(env):
     assert pkginfo["installer_item_location"].endswith("/App-1.0.dmg")
 
 
+def test_extracted_icon_goes_in_the_pr(env):
+    env.publish("App", "1.0", data=env.installers.app_dmg("App", "1.0", icon=True).read_bytes())
+    env.add_recipe("App.munki")
+    results = env.run(keys=("extract_icon=true",), jobs=2)  # Tool, a package, runs next to it
+    assert [r.status for r in results] == ["imported", "imported"], results
+    icons = {name: [f for f in git(env.root, "diff", "--name-only", "main", f"origin/autopkg/{name}-1.0").split()
+                    if f.startswith("munki_repo/icons/")] for name in ("App", "Tool")}
+    assert icons == {"App": ["munki_repo/icons/App.png"], "Tool": []}
+    assert env.status() == "" and "warning: no report named" not in "\n".join(env.logs)
+
+
 def test_placeholder_is_removed_before_the_full_pass(env):
     env.publish("App", "1.0")
     env.add_recipe("App.munki")

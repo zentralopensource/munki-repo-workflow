@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -167,22 +168,30 @@ class Installers:
             self.built[key] = out
         return self.built[key]
 
-    def app_dmg(self, name, version):
-        """A disk image (hdiutil) holding a minimal application bundle."""
-        key = ("dmg", name, version)
+    def app_dmg(self, name, version, icon=False):
+        """A disk image (hdiutil) holding a minimal application bundle, with
+        an icon (Calculator's) for MunkiImporter's extract_icon if asked."""
+        key = ("dmg", name, version, icon)
         if key not in self.built:
-            src = self.folder / f"src-{name}-{version}"
+            stem = f"{name}-{version}{'-icon' if icon else ''}"
+            src = self.folder / f"src-{stem}"
             contents = src / f"{name}.app" / "Contents"
             (contents / "MacOS").mkdir(parents=True)
             executable = contents / "MacOS" / name
             executable.write_text("#!/bin/sh\nexit 0\n")
             executable.chmod(0o755)
-            (contents / "Info.plist").write_bytes(plistlib.dumps({
+            info = {
                 "CFBundleExecutable": name, "CFBundleIdentifier": f"com.example.{name.lower()}",
                 "CFBundleName": name, "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": version, "CFBundleVersion": version,
-                "LSMinimumSystemVersion": "13.0"}))
-            out = self.folder / f"{name}-{version}.dmg"
+                "LSMinimumSystemVersion": "13.0"}
+            if icon:
+                (contents / "Resources").mkdir()
+                shutil.copy("/System/Applications/Calculator.app/Contents/Resources/AppIcon.icns",
+                            contents / "Resources" / "AppIcon.icns")
+                info["CFBundleIconFile"] = "AppIcon"
+            (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            out = self.folder / f"{stem}.dmg"
             # hosted runners sometimes answer "Resource busy" on the first try
             _run(["hdiutil", "create", "-quiet", "-srcfolder", src, "-volname", name, "-format", "UDZO", "-ov",
                   out], attempts=3)
